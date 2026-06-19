@@ -128,6 +128,31 @@ python -m app.main_quality --event-id 1
 - есть ли orderbook data;
 - есть ли большие разрывы между snapshots.
 
+## Визуальный отчёт по event
+
+Создать интерактивный HTML-отчёт по одному funding event:
+
+```powershell
+python app/visual_report.py --event-id 660
+```
+
+Файл будет сохранён в:
+
+```text
+reports/events/<event_id>_<symbol>_visual_report.html
+```
+
+В отчёт входят:
+
+- price movement around funding;
+- normalized directional move;
+- spread around funding;
+- orderbook depth around funding;
+- market impact by position size;
+- template PnL heatmap, если есть таблица `template_results`.
+
+Если `template_results` ещё нет, соответствующая секция будет показана как placeholder, а остальные графики построятся нормально.
+
 ## Настройки
 
 Настройки можно менять через переменные окружения:
