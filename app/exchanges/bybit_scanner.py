@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
-from app.bybit_rest_client import BybitRestClient
+from app.exchanges.bybit_rest_client import BybitRestClient
 from app.config import Settings
 from app.db import Database
 from app.models import FundingTicker, InstrumentInfo
@@ -32,7 +32,7 @@ class FundingScanner:
         valid_tickers = [ticker for ticker in tickers if ticker.symbol in instruments]
         valid_tickers.sort(key=lambda item: abs(item.funding_rate), reverse=True)
 
-        active_symbols = self.db.get_active_symbols()
+        active_symbols = self.db.get_active_symbols(exchange="bybit")
         added_or_updated = 0
         dropped = 0
         observed = 0

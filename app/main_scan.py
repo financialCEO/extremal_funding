@@ -4,10 +4,10 @@ import argparse
 import asyncio
 import logging
 
-from app.bybit_rest_client import BybitRestClient
 from app.config import settings
 from app.db import Database
-from app.scanner import FundingScanner
+from app.exchanges.bybit_rest_client import BybitRestClient
+from app.exchanges.bybit_scanner import FundingScanner
 from app.utils import ms_to_iso, setup_logging
 
 

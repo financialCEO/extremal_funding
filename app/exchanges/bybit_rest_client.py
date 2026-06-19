@@ -7,6 +7,7 @@ import httpx
 
 from app.config import Settings
 from app.models import FundingTicker, InstrumentInfo
+from app.rate_limiter import TokenBucket
 from app.utils import parse_float, parse_int
 
 
@@ -24,6 +25,7 @@ class BybitRestClient:
             base_url=settings.bybit_rest_base_url,
             timeout=settings.http_timeout_s,
         )
+        self._rate_limiter = TokenBucket(settings.bybit_safe_rps, settings.bybit_safe_rps)
 
     async def __aenter__(self) -> "BybitRestClient":
         return self
@@ -35,6 +37,7 @@ class BybitRestClient:
         await self._client.aclose()
 
     async def _get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
+        await self._rate_limiter.acquire()
         response = await self._client.get(path, params=params)
         response.raise_for_status()
         payload = response.json()

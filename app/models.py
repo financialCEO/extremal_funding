@@ -7,7 +7,6 @@ from typing import Any
 ACTIVE_EVENT_STATUSES = {
     "WATCHING",
     "ELIGIBLE",
-    "WAITING_FOR_CAPTURE",
     "CAPTURING_PRE",
     "FUNDING_MOMENT",
     "CAPTURING_POST",

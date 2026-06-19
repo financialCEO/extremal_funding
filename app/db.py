@@ -130,6 +130,7 @@ class Database:
         status: str,
         source: str,
         reason: str,
+        exchange: str = "bybit",
     ) -> int:
         ts = now_ms()
         raw_json = orjson.dumps(ticker.raw).decode("utf-8")
@@ -142,7 +143,7 @@ class Database:
                     detected_ts, status, skip_reason, raw_source_json,
                     raw_exchange_json, created_at_ms, updated_at_ms
                 )
-                VALUES (?, 'bybit', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(exchange, symbol, next_funding_ts) DO UPDATE SET
                     funding_rate_final = excluded.funding_rate_final,
                     status = excluded.status,
@@ -152,6 +153,7 @@ class Database:
                 """,
                 (
                     source,
+                    exchange,
                     ticker.symbol,
                     instrument.base_asset,
                     instrument.quote_asset,
@@ -170,9 +172,9 @@ class Database:
             row = conn.execute(
                 """
                 SELECT id FROM funding_events
-                WHERE exchange = 'bybit' AND symbol = ? AND next_funding_ts = ?
+                WHERE exchange = ? AND symbol = ? AND next_funding_ts = ?
                 """,
-                (ticker.symbol, ticker.next_funding_ts),
+                (exchange, ticker.symbol, ticker.next_funding_ts),
             ).fetchone()
             return int(row["id"])
 
@@ -182,6 +184,7 @@ class Database:
         state: str,
         reason: str,
         ts_exchange: int | None = None,
+        exchange: str = "bybit",
     ) -> None:
         with self.connect() as conn:
             conn.execute(
@@ -191,9 +194,10 @@ class Database:
                     abs_funding_rate, next_funding_ts, bid, ask, last_price,
                     mark_price, index_price, watchlist_state, reason, raw_ticker_json
                 )
-                VALUES ('bybit', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    exchange,
                     ticker.symbol,
                     now_ms(),
                     ts_exchange,
@@ -211,7 +215,7 @@ class Database:
                 ),
             )
 
-    def mark_symbol_dropped(self, symbol: str, reason: str) -> int:
+    def mark_symbol_dropped(self, symbol: str, reason: str, exchange: str = "bybit") -> int:
         with self.connect() as conn:
             cursor = conn.execute(
                 f"""
@@ -219,22 +223,29 @@ class Database:
                 SET status = 'DROPPED_FUNDING_NORMALIZED',
                     skip_reason = ?,
                     updated_at_ms = ?
-                WHERE exchange = 'bybit'
+                WHERE exchange = ?
                   AND symbol = ?
                   AND status IN ({",".join("?" for _ in ACTIVE_EVENT_STATUSES)})
                 """,
-                (reason, now_ms(), symbol, *sorted(ACTIVE_EVENT_STATUSES)),
+                (reason, now_ms(), exchange, symbol, *sorted(ACTIVE_EVENT_STATUSES)),
             )
             return int(cursor.rowcount)
 
-    def get_active_symbols(self) -> set[str]:
+    def get_active_symbols(self, exchange: str | None = None) -> set[str]:
         with self.connect() as conn:
+            exchange_filter = "" if exchange is None else "AND exchange = ?"
+            params: tuple[Any, ...]
+            if exchange is None:
+                params = tuple(sorted(ACTIVE_EVENT_STATUSES))
+            else:
+                params = (*sorted(ACTIVE_EVENT_STATUSES), exchange)
             rows = conn.execute(
                 f"""
                 SELECT DISTINCT symbol FROM funding_events
                 WHERE status IN ({",".join("?" for _ in ACTIVE_EVENT_STATUSES)})
+                  {exchange_filter}
                 """,
-                tuple(sorted(ACTIVE_EVENT_STATUSES)),
+                params,
             ).fetchall()
         return {str(row["symbol"]) for row in rows}
 
@@ -282,6 +293,18 @@ class Database:
                 (ts_ms,),
             ).fetchone()
         return int(row["dropped_count"] or 0)
+
+    def get_dropped_exchanges_after(self, ts_ms: int) -> set[str]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT exchange FROM funding_events
+                WHERE status = 'DROPPED_FUNDING_NORMALIZED'
+                  AND updated_at_ms > ?
+                """,
+                (ts_ms,),
+            ).fetchall()
+        return {str(row["exchange"]) for row in rows}
 
     def insert_snapshot_batch(self, snapshots: list[SnapshotBundle]) -> None:
         if not snapshots:

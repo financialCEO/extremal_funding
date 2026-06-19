@@ -21,8 +21,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.config import settings
-from app.utils import setup_logging
+from app.config import settings  # noqa: E402
+from app.utils import setup_logging  # noqa: E402
 
 
 logger = logging.getLogger(__name__)
@@ -67,7 +67,7 @@ def load_event_context(db_path: Path, event_id: int) -> EventContext:
             ORDER BY seconds_to_funding, ts_local
             """,
             conn,
-            params=(event_id,),
+            params=[event_id],
         )
         orderbook = pd.read_sql_query(
             """
@@ -77,7 +77,7 @@ def load_event_context(db_path: Path, event_id: int) -> EventContext:
             ORDER BY seconds_to_funding, ts_local
             """,
             conn,
-            params=(event_id,),
+            params=[event_id],
         )
         templates = _load_template_results(conn, event_id)
     finally:
@@ -111,8 +111,9 @@ def calculate_quality_status(market: pd.DataFrame, orderbook: pd.DataFrame) -> t
             notes.append("No market snapshots inside T-10s..T+15s.")
         if post_count == 0:
             notes.append("No post-funding market snapshots.")
-        if "ts_local" in market and len(market) > 1:
-            max_gap_ms = int(market["ts_local"].sort_values().diff().max())
+        if "ts_local" in market.columns and len(market) > 1:
+            ts_local = pd.Series(market["ts_local"])
+            max_gap_ms = int(ts_local.sort_values().diff().max())
             if max_gap_ms > 2_000:
                 notes.append(f"Large market timestamp gap: {max_gap_ms} ms.")
         if not {"bid", "ask"}.issubset(market.columns) or market[["bid", "ask"]].dropna().empty:
@@ -146,7 +147,7 @@ def build_price_chart(ctx: EventContext) -> tuple[str, list[str]]:
         ("index_price", "Index price", "#80ed99", "dot", 1.4),
     ]
     for column, name, color, dash, width in line_specs:
-        if column in df and df[column].notna().any():
+        if column in df.columns and bool(df[column].notna().any()):
             fig.add_trace(
                 go.Scatter(
                     x=df["seconds_to_funding"],
@@ -219,7 +220,7 @@ def build_spread_chart(ctx: EventContext) -> tuple[str, list[str]]:
 
     df = df.dropna(subset=["bid", "ask"]).copy()
     df["display_mid"] = (df["bid"] + df["ask"]) / 2
-    df = df[df["display_mid"] > 0]
+    df = df.loc[df["display_mid"] > 0].copy()
     if df.empty:
         return placeholder("Spread around funding", "Cannot calculate spread from bid/ask."), []
     df["spread_bps"] = (df["ask"] - df["bid"]) / df["display_mid"] * 10_000
@@ -271,7 +272,7 @@ def build_depth_chart(ctx: EventContext) -> tuple[str, list[str]]:
         ("ask_depth_100bps", "Ask depth 100bps", "#ffccd5", "legendonly"),
     ]
     for column, name, color, visible in specs:
-        if column in df and df[column].notna().any():
+        if column in df.columns and bool(df[column].notna().any()):
             fig.add_trace(
                 go.Scatter(
                     x=df["seconds_to_funding"],
@@ -353,7 +354,11 @@ def build_template_heatmap(ctx: EventContext, template_name: str | None, size: f
             "template_results table is missing or has no rows for this event.",
         ), ["Offline template simulator has not produced results yet."]
 
-    df = df[df.get("is_valid", 1).fillna(1).astype(bool)].copy()
+    if "is_valid" in df.columns:
+        valid_mask = df["is_valid"].fillna(1).astype(bool)
+    else:
+        valid_mask = pd.Series(True, index=df.index)
+    df = df.loc[valid_mask].copy()
     if df.empty:
         return placeholder("Template PnL heatmap", "All template rows are invalid."), []
 
@@ -362,7 +367,7 @@ def build_template_heatmap(ctx: EventContext, template_name: str | None, size: f
     if size is None or size not in set(df["position_size_usd"]):
         size = float(df[df["template_name"] == template_name]["position_size_usd"].iloc[0])
 
-    selected = df[(df["template_name"] == template_name) & (df["position_size_usd"] == size)].copy()
+    selected = df.loc[(df["template_name"] == template_name) & (df["position_size_usd"] == size)].copy()
     if selected.empty:
         return placeholder("Template PnL heatmap", "No template rows match selected template/size."), []
     selected["net_return_pct"] = selected["net_return"] * 100
@@ -733,7 +738,8 @@ def price_comments(df: pd.DataFrame) -> list[str]:
             comments.append(f"Display midpoint changed by {(end / start - 1) * 100:.3f}% over the recorded window.")
         zone = view[view["seconds_to_funding"].between(-5, 5)]
         if not zone.empty and start > 0:
-            zone_move = (float(zone["mid"].iloc[-1]) / float(zone["mid"].iloc[0]) - 1) * 100
+            zone_mid = zone.loc[:, "mid"]
+            zone_move = (float(zone_mid.iloc[-1]) / float(zone_mid.iloc[0]) - 1) * 100
             comments.append(f"Move inside T±5s uncertainty zone: {zone_move:.3f}%.")
     return comments
 
@@ -743,9 +749,13 @@ def normalized_comments(df: pd.DataFrame) -> list[str]:
     pre = df[df["seconds_to_funding"] < 0]
     post = df[df["seconds_to_funding"] > 0]
     if not pre.empty:
-        comments.append(f"Pre-funding normalized move ended at {pre['normalized_move_pct'].iloc[-1]:.3f}%.")
+        comments.append(
+            f"Pre-funding normalized move ended at {float(pre.loc[:, 'normalized_move_pct'].iloc[-1]):.3f}%."
+        )
     if not post.empty:
-        comments.append(f"Post-funding normalized move ended at {post['normalized_move_pct'].iloc[-1]:.3f}%.")
+        comments.append(
+            f"Post-funding normalized move ended at {float(post.loc[:, 'normalized_move_pct'].iloc[-1]):.3f}%."
+        )
     return comments
 
 
@@ -761,9 +771,9 @@ def depth_comments(df: pd.DataFrame) -> list[str]:
     comments: list[str] = []
     zone = df[df["seconds_to_funding"].between(-5, 5)]
     for column, label in (("bid_depth_10bps", "Bid 10bps"), ("ask_depth_10bps", "Ask 10bps")):
-        if column in df and df[column].notna().any():
+        if column in df.columns and bool(df[column].notna().any()):
             median_depth = df[column].median()
-            zone_min = zone[column].min() if not zone.empty else math.nan
+            zone_min = zone.loc[:, column].min() if not zone.empty else math.nan
             comments.append(f"{label} median depth: {median_depth:,.0f} USDT.")
             if not math.isnan(zone_min) and median_depth > 0 and zone_min < median_depth * 0.5:
                 comments.append(f"{label} depth dropped sharply inside T±5s.")
@@ -775,9 +785,9 @@ def impact_comments(df: pd.DataFrame) -> list[str]:
     for size in (1000, 5000):
         buy_col = f"buy_{size}"
         sell_col = f"sell_{size}"
-        if buy_col in df:
+        if buy_col in df.columns:
             comments.append(f"{size} USDT buy median impact: {df[buy_col].median(skipna=True):.2f} bps.")
-        if sell_col in df:
+        if sell_col in df.columns:
             comments.append(f"{size} USDT sell median impact: {df[sell_col].median(skipna=True):.2f} bps.")
     return comments
 
@@ -791,7 +801,7 @@ def _load_template_results(conn: sqlite3.Connection, event_id: int) -> pd.DataFr
     return pd.read_sql_query(
         "SELECT * FROM template_results WHERE event_id = ?",
         conn,
-        params=(event_id,),
+        params=[event_id],
     )
 
 

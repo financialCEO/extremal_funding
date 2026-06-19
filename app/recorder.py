@@ -8,9 +8,11 @@ from typing import Any
 
 import orjson
 
-from app.bybit_ws_client import websocket_reader
 from app.config import Settings
 from app.db import Database
+from app.exchanges.bybit_ws_client import websocket_reader
+from app.exchanges.gate_ws_client import gate_websocket_reader
+from app.exchanges.okx_ws_client import okx_websocket_reader
 from app.models import FundingEvent, OrderbookState, SnapshotBundle, TickerState
 from app.utils import now_ms, parse_float, parse_int
 
@@ -19,8 +21,9 @@ logger = logging.getLogger(__name__)
 
 
 class MarketState:
-    def __init__(self, symbols: list[str], depth: int) -> None:
+    def __init__(self, symbols: list[str], depth: int, exchange: str = "bybit") -> None:
         self.depth = depth
+        self.exchange = exchange
         self._lock = asyncio.Lock()
         self.tickers: dict[str, TickerState] = {symbol: TickerState(symbol=symbol) for symbol in symbols}
         self.orderbooks: dict[str, OrderbookState] = {
@@ -28,6 +31,12 @@ class MarketState:
         }
 
     async def apply_ticker_message(self, message: dict[str, Any]) -> None:
+        if self.exchange == "gate":
+            await self._apply_gate_ticker_message(message)
+            return
+        if self.exchange == "okx":
+            await self._apply_okx_ticker_message(message)
+            return
         topic = str(message.get("topic") or "")
         if not topic.startswith("tickers."):
             return
@@ -42,6 +51,12 @@ class MarketState:
             _update_ticker_state(state, data)
 
     async def apply_orderbook_message(self, message: dict[str, Any]) -> None:
+        if self.exchange == "gate":
+            await self._apply_gate_orderbook_message(message)
+            return
+        if self.exchange == "okx":
+            await self._apply_okx_orderbook_message(message)
+            return
         topic = str(message.get("topic") or "")
         if not topic.startswith("orderbook."):
             return
@@ -65,6 +80,98 @@ class MarketState:
                 _apply_delta(state.bids, data.get("b", []))
                 _apply_delta(state.asks, data.get("a", []))
                 state.is_ready = True
+
+    async def _apply_gate_ticker_message(self, message: dict[str, Any]) -> None:
+        if message.get("channel") != "futures.tickers" or message.get("event") != "update":
+            return
+        result = message.get("result")
+        if isinstance(result, dict):
+            items = [result]
+        elif isinstance(result, list):
+            items = [item for item in result if isinstance(item, dict)]
+        else:
+            return
+
+        async with self._lock:
+            for data in items:
+                symbol = str(data.get("contract") or "")
+                if not symbol:
+                    continue
+                state = self.tickers.setdefault(symbol, TickerState(symbol=symbol))
+                state.ts_exchange = parse_int(data.get("t")) or parse_int(message.get("time_ms")) or state.ts_exchange
+                state.raw.update(data)
+                _update_gate_ticker_state(state, data)
+
+    async def _apply_gate_orderbook_message(self, message: dict[str, Any]) -> None:
+        if message.get("channel") != "futures.obu" or message.get("event") != "update":
+            return
+        data = message.get("result")
+        if not isinstance(data, dict):
+            return
+        symbol = _gate_orderbook_symbol(data)
+        if not symbol:
+            return
+        async with self._lock:
+            state = self.orderbooks.setdefault(symbol, OrderbookState(symbol=symbol))
+            state.ts_exchange = parse_int(data.get("t")) or parse_int(message.get("time_ms")) or state.ts_exchange
+            state.update_id = parse_int(data.get("u")) or state.update_id
+            state.seq = parse_int(data.get("u")) or state.seq
+            if data.get("full") is True:
+                state.bids = _levels_to_dict(data.get("b", []))
+                state.asks = _levels_to_dict(data.get("a", []))
+                state.is_ready = True
+                return
+            _apply_delta(state.bids, data.get("b", []))
+            _apply_delta(state.asks, data.get("a", []))
+            state.is_ready = True
+
+    async def _apply_okx_ticker_message(self, message: dict[str, Any]) -> None:
+        arg = message.get("arg")
+        if not isinstance(arg, dict) or arg.get("channel") != "tickers":
+            return
+        data_items = message.get("data")
+        if not isinstance(data_items, list):
+            return
+        async with self._lock:
+            for data in data_items:
+                if not isinstance(data, dict):
+                    continue
+                symbol = str(data.get("instId") or arg.get("instId") or "")
+                if not symbol:
+                    continue
+                state = self.tickers.setdefault(symbol, TickerState(symbol=symbol))
+                state.ts_exchange = parse_int(data.get("ts")) or state.ts_exchange
+                state.raw.update(data)
+                _update_okx_ticker_state(state, data)
+
+    async def _apply_okx_orderbook_message(self, message: dict[str, Any]) -> None:
+        arg = message.get("arg")
+        channel = str(arg.get("channel") or "") if isinstance(arg, dict) else ""
+        if not isinstance(arg, dict) or not channel.startswith("books"):
+            return
+        symbol = str(arg.get("instId") or "")
+        if not symbol:
+            return
+        data_items = message.get("data")
+        if not isinstance(data_items, list):
+            return
+        action = str(message.get("action") or "")
+        async with self._lock:
+            state = self.orderbooks.setdefault(symbol, OrderbookState(symbol=symbol))
+            for data in data_items:
+                if not isinstance(data, dict):
+                    continue
+                state.ts_exchange = parse_int(data.get("ts")) or state.ts_exchange
+                state.update_id = parse_int(data.get("seqId")) or state.update_id
+                state.seq = parse_int(data.get("seqId")) or state.seq
+                if action == "snapshot" or not state.is_ready:
+                    state.bids = _levels_to_dict(data.get("bids", []))
+                    state.asks = _levels_to_dict(data.get("asks", []))
+                    state.is_ready = True
+                else:
+                    _apply_delta(state.bids, data.get("bids", []))
+                    _apply_delta(state.asks, data.get("asks", []))
+                    state.is_ready = True
 
     async def make_snapshot(self, event: FundingEvent, ts_local: int) -> SnapshotBundle | None:
         async with self._lock:
@@ -117,28 +224,68 @@ class FundingRecorder:
         if not events:
             logger.warning("No events to record")
             return
+        exchanges = {event.exchange for event in events}
+        if len(exchanges) != 1:
+            raise ValueError(f"FundingRecorder can record one exchange per task, got {sorted(exchanges)}")
+        exchange = exchanges.pop()
         symbols = sorted({event.symbol for event in events})
-        state = MarketState(symbols, self.settings.orderbook_depth)
+        state = MarketState(symbols, self.settings.orderbook_depth, exchange=exchange)
         ticker_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=self.settings.queue_maxsize)
         orderbook_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=self.settings.queue_maxsize)
         db_queue: asyncio.Queue[SnapshotBundle] = asyncio.Queue(maxsize=self.settings.queue_maxsize)
         stop_event = asyncio.Event()
 
-        ticker_topics = [f"tickers.{symbol}" for symbol in symbols]
-        orderbook_topics = [f"orderbook.{self.settings.orderbook_depth}.{symbol}" for symbol in symbols]
-
-        reader_tasks = [
-            asyncio.create_task(websocket_reader(self.settings, "ticker", ticker_topics, ticker_queue, stop_event)),
-            asyncio.create_task(
-                websocket_reader(self.settings, "orderbook", orderbook_topics, orderbook_queue, stop_event)
-            ),
-        ]
+        if exchange == "gate":
+            gate_orderbook_payload = [f"ob.{symbol}.{self.settings.orderbook_depth}" for symbol in symbols]
+            reader_tasks = [
+                asyncio.create_task(
+                    gate_websocket_reader(
+                        self.settings,
+                        "gate_ticker",
+                        {"futures.tickers": symbols},
+                        ticker_queue,
+                        stop_event,
+                    )
+                ),
+                asyncio.create_task(
+                    gate_websocket_reader(
+                        self.settings,
+                        "gate_orderbook",
+                        {"futures.obu": gate_orderbook_payload},
+                        orderbook_queue,
+                        stop_event,
+                    )
+                ),
+            ]
+        elif exchange == "okx":
+            ticker_args = [{"channel": "tickers", "instId": symbol} for symbol in symbols]
+            orderbook_args = [
+                {"channel": self.settings.okx_orderbook_channel, "instId": symbol}
+                for symbol in symbols
+            ]
+            reader_tasks = [
+                asyncio.create_task(
+                    okx_websocket_reader(self.settings, "okx_ticker", ticker_args, ticker_queue, stop_event)
+                ),
+                asyncio.create_task(
+                    okx_websocket_reader(self.settings, "okx_orderbook", orderbook_args, orderbook_queue, stop_event)
+                ),
+            ]
+        else:
+            ticker_topics = [f"tickers.{symbol}" for symbol in symbols]
+            orderbook_topics = [f"orderbook.{self.settings.orderbook_depth}.{symbol}" for symbol in symbols]
+            reader_tasks = [
+                asyncio.create_task(websocket_reader(self.settings, "ticker", ticker_topics, ticker_queue, stop_event)),
+                asyncio.create_task(
+                    websocket_reader(self.settings, "orderbook", orderbook_topics, orderbook_queue, stop_event)
+                ),
+            ]
         worker_tasks = [
             asyncio.create_task(_ticker_processor(ticker_queue, state, stop_event)),
             asyncio.create_task(_orderbook_processor(orderbook_queue, state, stop_event)),
             asyncio.create_task(_sampler(self.settings, events, state, db_queue, stop_event)),
             asyncio.create_task(_db_writer(self.settings, self.db, db_queue, stop_event)),
-            asyncio.create_task(_watch_funding_exit(self.settings, self.db, state, stop_event)),
+            asyncio.create_task(_watch_funding_exit(self.settings, self.db, state, stop_event, exchange)),
         ]
 
         for event in events:
@@ -254,6 +401,7 @@ async def _watch_funding_exit(
     db: Database,
     state: MarketState,
     stop_event: asyncio.Event,
+    exchange: str,
 ) -> None:
     already_dropped: set[str] = set()
     while not stop_event.is_set():
@@ -264,7 +412,7 @@ async def _watch_funding_exit(
                 f"WS funding {funding_rate:.6f} dropped below "
                 f"{settings.funding_exit_threshold:.6f}"
             )
-            affected = await asyncio.to_thread(db.mark_symbol_dropped, symbol, reason)
+            affected = await asyncio.to_thread(db.mark_symbol_dropped, symbol, reason, exchange)
             if affected:
                 already_dropped.add(symbol)
                 logger.info("Marked %s as dropped: %s", symbol, reason)
@@ -283,6 +431,8 @@ def _sample_interval_for(settings: Settings, event: FundingEvent, ts_local: int)
     if seconds_to_funding < settings.capture_core_start_s:
         return settings.sample_interval_pre_s
     if seconds_to_funding <= settings.capture_core_end_s:
+        if event.exchange == "okx":
+            return max(settings.sample_interval_core_s, settings.okx_sample_interval_core_s)
         return settings.sample_interval_core_s
     if seconds_to_funding <= settings.capture_post_fast_end_s:
         return settings.sample_interval_post_fast_s
@@ -301,15 +451,31 @@ def _update_ticker_state(state: TickerState, data: dict[str, Any]) -> None:
     state.index_price = parse_float(data.get("indexPrice")) if "indexPrice" in data else state.index_price
 
 
+def _update_gate_ticker_state(state: TickerState, data: dict[str, Any]) -> None:
+    state.funding_rate = parse_float(data.get("funding_rate")) if "funding_rate" in data else state.funding_rate
+    state.bid = parse_float(data.get("highest_bid")) if "highest_bid" in data else state.bid
+    state.ask = parse_float(data.get("lowest_ask")) if "lowest_ask" in data else state.ask
+    state.last_price = parse_float(data.get("last")) if "last" in data else state.last_price
+    state.mark_price = parse_float(data.get("mark_price")) if "mark_price" in data else state.mark_price
+    state.index_price = parse_float(data.get("index_price")) if "index_price" in data else state.index_price
+
+
+def _update_okx_ticker_state(state: TickerState, data: dict[str, Any]) -> None:
+    state.bid = parse_float(data.get("bidPx")) if "bidPx" in data else state.bid
+    state.ask = parse_float(data.get("askPx")) if "askPx" in data else state.ask
+    state.bid_size = parse_float(data.get("bidSz")) if "bidSz" in data else state.bid_size
+    state.ask_size = parse_float(data.get("askSz")) if "askSz" in data else state.ask_size
+    state.last_price = parse_float(data.get("last")) if "last" in data else state.last_price
+
+
 def _levels_to_dict(levels: Any) -> dict[str, str]:
     result: dict[str, str] = {}
     if not isinstance(levels, list):
         return result
     for level in levels:
-        if not isinstance(level, list) or len(level) < 2:
+        price, size = _level_price_size(level)
+        if price is None or size is None:
             continue
-        price = str(level[0])
-        size = str(level[1])
         if size != "0":
             result[price] = size
     return result
@@ -319,10 +485,9 @@ def _apply_delta(book_side: dict[str, str], levels: Any) -> None:
     if not isinstance(levels, list):
         return
     for level in levels:
-        if not isinstance(level, list) or len(level) < 2:
+        price, size = _level_price_size(level)
+        if price is None or size is None:
             continue
-        price = str(level[0])
-        size = str(level[1])
         if size == "0":
             book_side.pop(price, None)
         else:
@@ -337,3 +502,35 @@ def _top_bids(levels: dict[str, str], depth: int) -> list[list[str]]:
 def _top_asks(levels: dict[str, str], depth: int) -> list[list[str]]:
     prices = sorted(levels.keys(), key=float)[:depth]
     return [[price, levels[price]] for price in prices]
+
+
+def _level_price_size(level: Any) -> tuple[str | None, str | None]:
+    if isinstance(level, list) and len(level) >= 2:
+        return str(level[0]), str(level[1])
+    if isinstance(level, dict):
+        price = level.get("p") or level.get("price")
+        size = level.get("s") or level.get("size")
+        if price is not None and size is not None:
+            return str(price), str(size)
+    return None, None
+
+
+def _gate_symbol_from_stream(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    parts = value.split(".")
+    if len(parts) >= 3 and parts[0] == "ob":
+        return parts[1]
+    return ""
+
+
+def _gate_orderbook_symbol(data: dict[str, Any]) -> str:
+    contract = data.get("contract")
+    if isinstance(contract, str) and contract:
+        return contract
+    for key in ("s", "name"):
+        symbol = _gate_symbol_from_stream(data.get(key))
+        if symbol:
+            return symbol
+    raw_symbol = data.get("s")
+    return str(raw_symbol) if raw_symbol else ""
