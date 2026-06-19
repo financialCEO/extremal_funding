@@ -1,6 +1,7 @@
 __pycache__/
 *.py[cod]
 .venv/
+.vscode/
 .env
 data/*.sqlite
 data/*.sqlite-shm
