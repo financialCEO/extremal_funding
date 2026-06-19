@@ -1,0 +1,1 @@
+"""Extreme funding research recorder."""
