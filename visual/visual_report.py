@@ -11,7 +11,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import orjson
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.offline import get_plotlyjs
@@ -23,6 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from app.config import settings  # noqa: E402
 from app.utils import setup_logging  # noqa: E402
+from visual.common import estimate_market_impact_bps, parse_levels  # noqa: E402
 
 
 logger = logging.getLogger(__name__)
@@ -302,7 +302,7 @@ def build_impact_chart(ctx: EventContext) -> tuple[str, list[str]]:
         rows=2,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.09,
+        vertical_spacing=0.17,
         subplot_titles=("Buy impact through asks", "Sell impact into bids"),
     )
     palette = {
@@ -318,7 +318,7 @@ def build_impact_chart(ctx: EventContext) -> tuple[str, list[str]]:
                 x=impact_df["seconds_to_funding"],
                 y=impact_df[f"buy_{size}"],
                 mode="lines",
-                name=f"Buy {size} USDT",
+                name=f"{size} USDT",
                 legendgroup=f"{size}",
                 line=dict(color=palette[size], width=1.8),
             ),
@@ -339,9 +339,45 @@ def build_impact_chart(ctx: EventContext) -> tuple[str, list[str]]:
             col=1,
         )
 
-    decorate_time_figure(fig, title=event_title(ctx, "Market impact by position size"))
+    decorate_base_layout(fig, title=event_title(ctx, "Market impact by position size"))
+    fig.update_layout(
+        height=900,
+        hovermode="x unified",
+        margin=dict(l=82, r=42, t=120, b=125),
+        legend=dict(orientation="h", yanchor="top", y=-0.10, xanchor="left", x=0),
+    )
+    for row in (1, 2):
+        fig.add_vline(
+            x=0,
+            row=row,
+            col=1,
+            line_width=2,
+            line_dash="dash",
+            line_color="#ffffff",
+        )
+        fig.add_vrect(
+            x0=-5,
+            x1=5,
+            row=row,
+            col=1,
+            fillcolor="#f77f00",
+            opacity=0.16,
+            line_width=0,
+        )
+    fig.add_annotation(
+        xref="paper",
+        yref="paper",
+        x=0.995,
+        y=1.025,
+        xanchor="right",
+        yanchor="bottom",
+        text="T=0; shaded zone T-5s..T+5s",
+        showarrow=False,
+        font=dict(size=11, color="#cbd5e1"),
+    )
     fig.update_yaxes(title_text="Buy impact, bps", row=1, col=1)
     fig.update_yaxes(title_text="Sell impact, bps", row=2, col=1)
+    fig.update_xaxes(title_text=None, row=1, col=1)
     fig.update_xaxes(title_text="Seconds to funding", row=2, col=1)
     return fig_html(fig), impact_comments(impact_df)
 
@@ -436,7 +472,11 @@ def write_report(ctx: EventContext, html_report: str) -> Path:
 
 
 def fig_html(fig: go.Figure) -> str:
-    return fig.to_html(full_html=False, include_plotlyjs=False, config={"displaylogo": False})
+    return fig.to_html(
+        full_html=False,
+        include_plotlyjs=False,
+        config={"displaylogo": False, "responsive": True},
+    )
 
 
 def decorate_time_figure(fig: go.Figure, title: str) -> None:
@@ -457,7 +497,7 @@ def decorate_time_figure(fig: go.Figure, title: str) -> None:
         fillcolor="#f77f00",
         opacity=0.16,
         line_width=0,
-        annotation_text="Bybit uncertainty zone T-5s..T+5s",
+        annotation_text="Funding uncertainty zone T-5s..T+5s",
         annotation_position="bottom left",
     )
 
@@ -466,7 +506,7 @@ def decorate_base_layout(fig: go.Figure, title: str) -> None:
     fig.update_layout(
         template=PLOT_TEMPLATE,
         title=dict(text=title, x=0.02, xanchor="left"),
-        width=1320,
+        autosize=True,
         height=660,
         margin=dict(l=70, r=40, t=110, b=105),
         paper_bgcolor="#0b1020",
@@ -538,7 +578,7 @@ def full_html(ctx: EventContext, body: str) -> str:
       line-height: 1.45;
     }}
     .page {{
-      width: min(1440px, calc(100vw - 48px));
+      width: min(1680px, calc(100vw - 48px));
       margin: 0 auto;
       padding: 32px 0 56px;
     }}
@@ -580,6 +620,9 @@ def full_html(ctx: EventContext, body: str) -> str:
       border-radius: 8px;
       border: 1px solid rgba(255,255,255,0.06);
     }}
+    .chart-wrap .plotly-graph-div {{
+      width: 100% !important;
+    }}
     .interpretation {{
       margin-top: 14px;
       padding: 13px 15px;
@@ -599,7 +642,7 @@ def full_html(ctx: EventContext, body: str) -> str:
     }}
     @media (max-width: 900px) {{
       .meta-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
-      .page {{ width: min(100vw - 24px, 1440px); }}
+      .page {{ width: min(100vw - 24px, 1680px); }}
     }}
   </style>
 </head>
@@ -664,69 +707,6 @@ def calculate_impact_frame(orderbook: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def estimate_market_impact_bps(
-    side: str,
-    position_size_usd: float,
-    bids: list[tuple[float, float]],
-    asks: list[tuple[float, float]],
-) -> float:
-    if side == "buy":
-        best_ask = asks[0][0]
-        remaining_usd = position_size_usd
-        total_qty = 0.0
-        total_cost = 0.0
-        for price, size in asks:
-            level_notional = price * size
-            take_notional = min(remaining_usd, level_notional)
-            take_qty = take_notional / price
-            total_qty += take_qty
-            total_cost += take_notional
-            remaining_usd -= take_notional
-            if remaining_usd <= 1e-9:
-                break
-        if remaining_usd > 1e-9 or total_qty <= 0:
-            return math.nan
-        avg_price = total_cost / total_qty
-        return max(0.0, (avg_price - best_ask) / best_ask * 10_000)
-
-    best_bid = bids[0][0]
-    target_qty = position_size_usd / best_bid
-    remaining_qty = target_qty
-    total_proceeds = 0.0
-    for price, size in bids:
-        take_qty = min(remaining_qty, size)
-        total_proceeds += take_qty * price
-        remaining_qty -= take_qty
-        if remaining_qty <= 1e-12:
-            break
-    if remaining_qty > 1e-12 or target_qty <= 0:
-        return math.nan
-    avg_price = total_proceeds / target_qty
-    return max(0.0, (best_bid - avg_price) / best_bid * 10_000)
-
-
-def parse_levels(raw_json: str, reverse: bool) -> list[tuple[float, float]]:
-    try:
-        levels = orjson.loads(raw_json)
-    except orjson.JSONDecodeError:
-        return []
-    parsed: list[tuple[float, float]] = []
-    if not isinstance(levels, list):
-        return parsed
-    for level in levels:
-        if not isinstance(level, list) or len(level) < 2:
-            continue
-        try:
-            price = float(level[0])
-            size = float(level[1])
-        except (TypeError, ValueError):
-            continue
-        if price > 0 and size > 0:
-            parsed.append((price, size))
-    parsed.sort(key=lambda item: item[0], reverse=reverse)
-    return parsed
-
-
 def price_comments(df: pd.DataFrame) -> list[str]:
     comments: list[str] = []
     if {"bid", "ask"}.issubset(df.columns) and not df[["bid", "ask"]].dropna().empty:
@@ -740,7 +720,7 @@ def price_comments(df: pd.DataFrame) -> list[str]:
         if not zone.empty and start > 0:
             zone_mid = zone.loc[:, "mid"]
             zone_move = (float(zone_mid.iloc[-1]) / float(zone_mid.iloc[0]) - 1) * 100
-            comments.append(f"Move inside T±5s uncertainty zone: {zone_move:.3f}%.")
+            comments.append(f"Move inside T-5s..T+5s uncertainty zone: {zone_move:.3f}%.")
     return comments
 
 
@@ -750,11 +730,13 @@ def normalized_comments(df: pd.DataFrame) -> list[str]:
     post = df[df["seconds_to_funding"] > 0]
     if not pre.empty:
         comments.append(
-            f"Pre-funding normalized move ended at {float(pre.loc[:, 'normalized_move_pct'].iloc[-1]):.3f}%."
+            "Normalized move immediately before funding: "
+            f"{float(pre.loc[:, 'normalized_move_pct'].iloc[-1]):.3f}% versus recording start."
         )
     if not post.empty:
         comments.append(
-            f"Post-funding normalized move ended at {float(post.loc[:, 'normalized_move_pct'].iloc[-1]):.3f}%."
+            "Normalized move at recording end: "
+            f"{float(post.loc[:, 'normalized_move_pct'].iloc[-1]):.3f}% versus recording start."
         )
     return comments
 
@@ -763,7 +745,7 @@ def spread_comments(df: pd.DataFrame) -> list[str]:
     comments = [f"Median spread: {df['spread_bps'].median():.2f} bps; max spread: {df['spread_bps'].max():.2f} bps."]
     zone = df[df["seconds_to_funding"].between(-5, 5)]
     if not zone.empty and zone["spread_bps"].max() > df["spread_bps"].median() * 2:
-        comments.append("Spread spiked inside T±5s uncertainty zone.")
+        comments.append("Spread spiked inside T-5s..T+5s uncertainty zone.")
     return comments
 
 
@@ -776,7 +758,7 @@ def depth_comments(df: pd.DataFrame) -> list[str]:
             zone_min = zone.loc[:, column].min() if not zone.empty else math.nan
             comments.append(f"{label} median depth: {median_depth:,.0f} USDT.")
             if not math.isnan(zone_min) and median_depth > 0 and zone_min < median_depth * 0.5:
-                comments.append(f"{label} depth dropped sharply inside T±5s.")
+                comments.append(f"{label} depth dropped sharply inside T-5s..T+5s.")
     return comments
 
 
