@@ -37,6 +37,18 @@ class OrderbookMetrics:
     imbalance_25bps: float | None
 
 
+@dataclass(slots=True)
+class BackfillStats:
+    total: int
+    ready_before: int
+    missing_before: int
+    selected: int
+    calculated_now: int
+    failed: int
+    ready_after: int
+    missing_after: int
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -107,19 +119,38 @@ def backfill(
     limit: int | None,
     event_id: int | None,
     dry_run: bool,
-) -> None:
+) -> BackfillStats:
     conn = connect(db_path)
     try:
+        total, ready_before = _count_metric_rows(conn, event_id)
+        missing_before = total - ready_before
         total_selected = 0
         total_updated = 0
+        calculated_now = 0
+        failed = 0
+        last_id = 0
         while True:
-            rows = _fetch_rows(conn, batch_size=batch_size, limit=limit, event_id=event_id)
+            remaining = None if limit is None else max(0, limit - total_selected)
+            if remaining == 0:
+                break
+            rows = _fetch_rows(
+                conn,
+                batch_size=batch_size,
+                remaining=remaining,
+                event_id=event_id,
+                after_id=last_id,
+            )
             if not rows:
                 break
+            last_id = int(rows[-1]["id"])
 
             updates: list[tuple[Any, ...]] = []
             for row in rows:
                 metrics = calculate_metrics(row["raw_bids_json"], row["raw_asks_json"])
+                if metrics.bid_depth_10bps is None:
+                    failed += 1
+                else:
+                    calculated_now += 1
                 updates.append(
                     (
                         metrics.bid_depth_10bps,
@@ -139,7 +170,7 @@ def backfill(
             total_selected += len(rows)
             if dry_run:
                 logger.info("Dry run: calculated metrics for %s rows", len(rows))
-                break
+                continue
 
             conn.executemany(
                 """
@@ -162,15 +193,26 @@ def backfill(
             total_updated += len(updates)
             logger.info("Updated %s rows, total_updated=%s", len(updates), total_updated)
 
-            if limit is not None and total_selected >= limit:
-                break
-
-        logger.info(
-            "Backfill complete: selected=%s updated=%s dry_run=%s",
-            total_selected,
-            total_updated,
-            dry_run,
+        _, ready_after = _count_metric_rows(conn, event_id)
+        missing_after = total - ready_after
+        stats = BackfillStats(
+            total=total,
+            ready_before=ready_before,
+            missing_before=missing_before,
+            selected=total_selected,
+            calculated_now=calculated_now if not dry_run else 0,
+            failed=failed,
+            ready_after=ready_after,
+            missing_after=missing_after,
         )
+        logger.info("Orderbook metrics total: %s", stats.total)
+        logger.info("Already calculated: %s", stats.ready_before)
+        logger.info("Missing before: %s", stats.missing_before)
+        logger.info("Calculated now: %s", stats.calculated_now)
+        logger.info("Failed rows: %s", stats.failed)
+        logger.info("Missing after: %s", stats.missing_after)
+        logger.info("Backfill selected=%s updated=%s dry_run=%s", total_selected, total_updated, dry_run)
+        return stats
     finally:
         conn.close()
 
@@ -178,12 +220,13 @@ def backfill(
 def _fetch_rows(
     conn: sqlite3.Connection,
     batch_size: int,
-    limit: int | None,
+    remaining: int | None,
     event_id: int | None,
+    after_id: int,
 ) -> list[sqlite3.Row]:
-    effective_limit = batch_size if limit is None else min(batch_size, limit)
-    params: list[Any] = []
-    where = "bid_depth_10bps IS NULL"
+    effective_limit = batch_size if remaining is None else min(batch_size, remaining)
+    params: list[Any] = [after_id]
+    where = "bid_depth_10bps IS NULL AND id > ?"
     if event_id is not None:
         where += " AND event_id = ?"
         params.append(event_id)
@@ -198,6 +241,24 @@ def _fetch_rows(
         """,
         params,
     ).fetchall()
+
+
+def _count_metric_rows(conn: sqlite3.Connection, event_id: int | None) -> tuple[int, int]:
+    where = ""
+    params: list[Any] = []
+    if event_id is not None:
+        where = "WHERE event_id = ?"
+        params.append(event_id)
+    row = conn.execute(
+        f"""
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN bid_depth_10bps IS NOT NULL THEN 1 ELSE 0 END) AS ready
+        FROM orderbook_snapshots
+        {where}
+        """,
+        params,
+    ).fetchone()
+    return int(row["total"] or 0), int(row["ready"] or 0)
 
 
 def _sum_notional(levels: Any) -> float:

@@ -22,17 +22,17 @@ from app.utils import now_ms, parse_float, setup_logging
 
 
 logger = logging.getLogger(__name__)
-SCAN_EXCHANGES = {"bybit", "okx", "gate"}
 
 
 class FundingDaemon:
     def __init__(self, db: Database) -> None:
         self.db = db
+        self.enabled_exchanges = set(settings.enabled_exchanges)
         self.active_recordings: dict[int, asyncio.Task[None]] = {}
         self.active_recording_exchanges: dict[int, str] = {}
         self.last_scan_ms = 0
         self.last_drop_check_ms = now_ms()
-        self.rescan_requested_by_exchange: set[str] = set(SCAN_EXCHANGES)
+        self.rescan_requested_by_exchange: set[str] = set(self.enabled_exchanges)
         self.next_hourly_scan_at = _next_hourly_scan_time()
         self.watchlist_symbols: set[str] = set()
         self.watchlist_stop_event: asyncio.Event | None = None
@@ -44,6 +44,7 @@ class FundingDaemon:
     async def run(self) -> None:
         self.db.init_schema()
         logger.info("Funding daemon started")
+        logger.info("Enabled exchanges: %s", sorted(self.enabled_exchanges))
         logger.info("Initial scan will run now")
 
         self._start_background_tasks()
@@ -53,7 +54,8 @@ class FundingDaemon:
                 self._cleanup_finished_recordings()
                 await self._start_ready_recordings()
                 await self._maybe_request_rescan_after_drop()
-                self._restart_gate_discovery_if_needed()
+                if "gate" in self.enabled_exchanges:
+                    self._restart_gate_discovery_if_needed()
                 await asyncio.sleep(settings.daemon_loop_interval_s)
         finally:
             await self._stop_background_tasks()
@@ -72,7 +74,11 @@ class FundingDaemon:
             return
 
         reason = "hourly" if hourly_scan_due else "requested"
-        requested = set(SCAN_EXCHANGES) if hourly_scan_due else set(self.rescan_requested_by_exchange)
+        requested = (
+            set(self.enabled_exchanges)
+            if hourly_scan_due
+            else set(self.rescan_requested_by_exchange) & self.enabled_exchanges
+        )
         logger.info("Running exchange scans, reason=%s exchanges=%s", reason, sorted(requested))
         try:
             if "bybit" in requested:
@@ -118,6 +124,9 @@ class FundingDaemon:
             logger.exception("OKX scan failed")
 
     def _start_gate_full_refresh_if_needed(self) -> None:
+        if "gate" not in self.enabled_exchanges:
+            self.rescan_requested_by_exchange.discard("gate")
+            return
         if self.gate_full_refresh_task is not None and not self.gate_full_refresh_task.done():
             logger.info("Gate full refresh already running; keeping current task")
             self.rescan_requested_by_exchange.discard("gate")
@@ -138,12 +147,15 @@ class FundingDaemon:
             await self._restart_gate_discovery_now()
         except Exception:
             logger.exception("Gate full refresh failed")
-            self.rescan_requested_by_exchange.add("gate")
+            if "gate" in self.enabled_exchanges:
+                self.rescan_requested_by_exchange.add("gate")
 
     async def _start_ready_recordings(self) -> None:
         current_ms = now_ms()
         events = self.db.get_ready_events(current_ms, lookahead_s=settings.capture_pre_window_s)
         for event in events:
+            if event.exchange not in self.enabled_exchanges:
+                continue
             if event.id in self.active_recordings:
                 continue
             if event.exchange == "gate" and self._active_recording_count("gate") >= settings.gate_max_active_recorders:
@@ -180,7 +192,8 @@ class FundingDaemon:
             logger.exception("Recorder failed for event_id=%s symbol=%s", event.id, event.symbol)
             self.db.update_event_status(event.id, "ERROR_API", "recorder task failed")
         finally:
-            self.rescan_requested_by_exchange.add(event.exchange)
+            if event.exchange in self.enabled_exchanges:
+                self.rescan_requested_by_exchange.add(event.exchange)
 
     def _cleanup_finished_recordings(self) -> None:
         finished_event_ids = [
@@ -198,10 +211,19 @@ class FundingDaemon:
         dropped_exchanges = await asyncio.to_thread(self.db.get_dropped_exchanges_after, self.last_drop_check_ms)
         self.last_drop_check_ms = now_ms()
         if dropped_exchanges:
-            logger.info("Detected dropped events; rescan requested for exchanges=%s", sorted(dropped_exchanges))
-            self.rescan_requested_by_exchange.update(dropped_exchanges)
+            enabled_dropped = dropped_exchanges & self.enabled_exchanges
+            if enabled_dropped:
+                logger.info(
+                    "Detected dropped events; rescan requested for exchanges=%s",
+                    sorted(enabled_dropped),
+                )
+                self.rescan_requested_by_exchange.update(enabled_dropped)
 
     async def _restart_watchlist_ticker_if_needed(self) -> None:
+        if "bybit" not in self.enabled_exchanges:
+            await self._stop_watchlist_ticker()
+            self.watchlist_symbols = set()
+            return
         symbols = self.db.get_active_symbols(exchange="bybit")
         if symbols == self.watchlist_symbols:
             return
@@ -273,11 +295,15 @@ class FundingDaemon:
             await asyncio.gather(reader_task, return_exceptions=True)
 
     def _start_background_tasks(self) -> None:
+        if "gate" not in self.enabled_exchanges:
+            return
         self.gate_discovery_task = asyncio.create_task(
             GateFundingDiscovery(settings, self.db).run(self.background_stop_event)
         )
 
     def _restart_gate_discovery_if_needed(self) -> None:
+        if "gate" not in self.enabled_exchanges:
+            return
         if self.gate_discovery_task is None:
             self._start_background_tasks()
             return
@@ -292,7 +318,7 @@ class FundingDaemon:
         )
 
     async def _restart_gate_discovery_now(self) -> None:
-        if self.background_stop_event.is_set():
+        if "gate" not in self.enabled_exchanges or self.background_stop_event.is_set():
             return
         if self.gate_discovery_task is not None:
             self.gate_discovery_task.cancel()

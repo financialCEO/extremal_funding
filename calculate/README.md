@@ -1,40 +1,62 @@
-# Calculate utilities
+# Расчет данных и стратегий
 
-Папка для отдельных утилит, которые работают с уже записанной SQLite-базой.
+Папка содержит офлайн-расчеты по уже записанной SQLite-базе. Эти скрипты не участвуют в live-сборе данных и не мешают WebSocket-рекордерам.
 
-Эти скрипты не являются частью live recorder. Их можно запускать отдельно после сбора данных.
+## Одна команда для полного расчета
 
-## backfill_orderbook_metrics.py
-
-Считает диагностические метрики стакана из уже сохранённых `raw_bids_json` и `raw_asks_json` в таблице `orderbook_snapshots`.
-
-Заполняет поля:
-
-- `bid_depth_10bps`
-- `ask_depth_10bps`
-- `bid_depth_25bps`
-- `ask_depth_25bps`
-- `bid_depth_50bps`
-- `ask_depth_50bps`
-- `bid_depth_100bps`
-- `ask_depth_100bps`
-- `imbalance_10bps`
-- `imbalance_25bps`
-
-Запуск из корня проекта:
+Для конкретного события:
 
 ```powershell
-python calculate/backfill_orderbook_metrics.py
+python -m calculate.run_calculations --event-id 47
 ```
 
-Пробный запуск без записи:
+Команда последовательно:
+
+1. досчитывает отсутствующие метрики стакана;
+2. рассчитывает все стратегии из `templates.md`;
+3. записывает результаты в `template_results`;
+4. пересобирает HTML-отчет события.
+
+Уже готовые метрики и полностью рассчитанные события пропускаются. Для принудительного повторного backtest используется `--force-backtest`, а для запуска без HTML-отчета — `--no-report`.
+
+Без `--event-id` обрабатываются все события со статусом `RECORDED`:
 
 ```powershell
-python calculate/backfill_orderbook_metrics.py --dry-run
+python -m calculate.run_calculations
 ```
 
-Посчитать только один event:
+При массовом запуске HTML для каждого события автоматически не строится.
+
+## Файлы
+
+### `backfill_orderbook_metrics.py`
+
+Читает сохраненные `raw_bids_json` и `raw_asks_json` из `orderbook_snapshots` и заполняет depth/imbalance-поля. Обрабатывает только строки, где метрики еще отсутствуют.
+
+Отдельный запуск:
 
 ```powershell
-python calculate/backfill_orderbook_metrics.py --event-id 660
+python -m calculate.backfill_orderbook_metrics --event-id 47
+python -m calculate.backfill_orderbook_metrics --dry-run --limit 5
 ```
+
+### `backtest_templates.py`
+
+Исполняет пять стратегий из `templates.md` на исторических стаканах. Цена сделки считается как VWAP по доступным уровням стакана; учитываются funding, taker-комиссии, стопы и недостаточная глубина.
+
+Результат каждой комбинации `event + strategy + position size + parameters` сохраняется отдельной строкой в `template_results`. `params_json` хранит параметры, `params_hash` защищает от дублей, `engine_version` позволяет пересчитать результаты после изменения логики движка.
+
+### `run_calculations.py`
+
+Оркестратор двух расчетов выше. Это основной файл, который следует запускать в обычной работе.
+
+## Как читать `template_results`
+
+- `gross_return` — ценовой результат вместе с funding, до комиссий;
+- `funding_income` — отдельно выделенная часть результата от funding;
+- `fees` — сумма taker-комиссий;
+- `net_return` — итог после комиссий;
+- `stopped` и `stop_phase` — сработал ли стоп и на какой фазе;
+- `is_valid = 0` — комбинацию нельзя честно рассчитать, например, не хватило глубины или снимка на нужном времени;
+- `invalid_reason` — конкретная причина;
+- `price_entry`, `price_reverse`, `price_exit` — VWAP фактических операций по сохраненному стакану.

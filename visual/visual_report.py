@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import logging
 import math
 import sqlite3
@@ -390,54 +391,226 @@ def build_template_heatmap(ctx: EventContext, template_name: str | None, size: f
             "template_results table is missing or has no rows for this event.",
         ), ["Offline template simulator has not produced results yet."]
 
-    if "is_valid" in df.columns:
-        valid_mask = df["is_valid"].fillna(1).astype(bool)
-    else:
-        valid_mask = pd.Series(True, index=df.index)
-    df = df.loc[valid_mask].copy()
-    if df.empty:
-        return placeholder("Template PnL heatmap", "All template rows are invalid."), []
-
     if template_name is None or template_name not in set(df["template_name"]):
         template_name = str(df["template_name"].iloc[0])
     if size is None or size not in set(df["position_size_usd"]):
         size = float(df[df["template_name"] == template_name]["position_size_usd"].iloc[0])
 
-    selected = df.loc[(df["template_name"] == template_name) & (df["position_size_usd"] == size)].copy()
-    if selected.empty:
-        return placeholder("Template PnL heatmap", "No template rows match selected template/size."), []
-    selected["net_return_pct"] = selected["net_return"] * 100
-    pivot = selected.pivot_table(
-        index="entry_offset_s",
-        columns="exit_offset_s",
-        values="net_return_pct",
-        aggfunc="mean",
-    ).sort_index()
-
-    fig = go.Figure(
-        data=go.Heatmap(
-            x=list(pivot.columns),
-            y=list(pivot.index),
-            z=pivot.to_numpy(),
-            colorscale=[
-                [0.0, "#8b1e3f"],
-                [0.45, "#202635"],
-                [0.5, "#111827"],
-                [0.55, "#1f3b32"],
-                [1.0, "#2a9d8f"],
-            ],
-            zmid=0,
-            colorbar=dict(title="Net return, %"),
-            hovertemplate=(
-                "entry=%{y}s<br>exit=%{x}s<br>"
-                "net=%{z:.4f}%<extra></extra>"
-            ),
-        )
+    fields = (
+        "template_name", "position_size_usd", "entry_offset_s", "exit_offset_s",
+        "reverse_offset_s", "reverse_hold_s", "confirm_offset_s",
+        "confirm_threshold_bps", "stop_bps", "price_entry", "price_reverse",
+        "price_exit", "gross_return", "funding_income", "fees", "net_return",
+        "stopped", "stop_phase", "exit_reason", "is_valid", "invalid_reason",
     )
-    decorate_base_layout(fig, title=event_title(ctx, f"Template PnL heatmap: {template_name}, {size:g} USDT"))
-    fig.update_xaxes(title_text="Exit offset, seconds")
-    fig.update_yaxes(title_text="Entry offset, seconds")
-    return fig_html(fig), ["Positive cells are green; negative cells are red; center is zero net return."]
+    records: list[dict[str, Any]] = []
+    for row in df.itertuples(index=False):
+        record: dict[str, Any] = {}
+        for field in fields:
+            value = getattr(row, field, None)
+            if value is None or bool(pd.isna(value)):
+                record[field] = None
+            elif hasattr(value, "item"):
+                record[field] = value.item()
+            else:
+                record[field] = value
+        records.append(record)
+
+    chart_id = f"template-explorer-{ctx.event['id']}"
+    data_json = json.dumps(records, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    initial_template = json.dumps(template_name)
+    initial_size = json.dumps(float(size))
+    explorer = f"""
+    <div class="template-explorer" id="{chart_id}">
+      <div class="template-controls">
+        <label>Стратегия<select data-role="strategy"></select></label>
+        <label>Размер позиции<select data-role="size"></select></label>
+        <label data-control="stop">Стоп-лосс<select data-role="stop"></select></label>
+        <label data-control="reverse">Время разворота<select data-role="reverse"></select></label>
+        <label data-control="confirm">Время подтверждения<select data-role="confirm"></select></label>
+        <label data-control="threshold">Порог подтверждения<select data-role="threshold"></select></label>
+      </div>
+      <div class="template-guide">
+        <strong>Как читать:</strong> каждая ячейка — один вариант сделки. По вертикали выбери время входа,
+        по горизонтали — время выхода. Число и цвет показывают итоговую доходность после funding и комиссий.
+        Зеленый — прибыль, красный — убыток, серый крест — вариант нельзя рассчитать.
+      </div>
+      <div class="template-status" data-role="status"></div>
+      <div class="template-chart" data-role="chart"></div>
+    </div>
+    <script>
+      (() => {{
+        const root = document.getElementById({json.dumps(chart_id)});
+        const rows = {data_json};
+        const initialTemplate = {initial_template};
+        const initialSize = {initial_size};
+        const get = role => root.querySelector(`[data-role="${{role}}"]`);
+        const control = name => root.querySelector(`[data-control="${{name}}"]`);
+        const strategy = get("strategy");
+        const size = get("size");
+        const stop = get("stop");
+        const reverse = get("reverse");
+        const confirm = get("confirm");
+        const threshold = get("threshold");
+        const strategyLabels = {{
+          PRE_ONLY: "Вход и выход до funding",
+          HOLD_THROUGH_FUNDING: "Удержание через funding",
+          POST_REVERSAL_ONLY: "Сделка после funding",
+          PRE_THEN_REVERSE: "Вход до funding и разворот",
+          PRE_THEN_CONDITIONAL_REVERSE: "Вход до funding и условный разворот"
+        }};
+
+        const numericSort = (a, b) => Number(a) - Number(b);
+        const unique = (items, field) => [...new Set(items.map(row => row[field] == null ? "none" : String(row[field])))]
+          .sort((a, b) => a === "none" ? -1 : b === "none" ? 1 : numericSort(a, b));
+        const labelValue = (field, value) => {{
+          if (value === "none") return "None";
+          if (field === "strategy") return strategyLabels[value] || value;
+          if (field === "size") return `${{Number(value).toLocaleString("en-US")}} USDT`;
+          if (field === "threshold" || field === "stop") return `${{value}} bps`;
+          return `T${{Number(value) >= 0 ? "+" : ""}}${{value}}s`;
+        }};
+        const setOptions = (select, values, field, preferred) => {{
+          const previous = preferred ?? select.value;
+          select.innerHTML = "";
+          for (const value of values) {{
+            const option = document.createElement("option");
+            option.value = value;
+            option.textContent = labelValue(field, value);
+            select.appendChild(option);
+          }}
+          if (values.includes(String(previous))) select.value = String(previous);
+        }};
+        const selectedBase = () => rows.filter(row =>
+          row.template_name === strategy.value && String(row.position_size_usd) === size.value
+        );
+        const matches = (row, field, select) =>
+          (row[field] == null ? "none" : String(row[field])) === select.value;
+
+        function refreshParameterControls() {{
+          let base = selectedBase();
+          setOptions(stop, unique(base, "stop_bps"), "stop");
+          const needsReverse = strategy.value === "PRE_THEN_REVERSE";
+          const needsConfirm = strategy.value === "PRE_THEN_CONDITIONAL_REVERSE";
+          control("reverse").hidden = !needsReverse;
+          control("confirm").hidden = !needsConfirm;
+          control("threshold").hidden = !needsConfirm;
+          if (needsReverse) setOptions(reverse, unique(base, "reverse_offset_s"), "reverse");
+          if (needsConfirm) {{
+            setOptions(confirm, unique(base, "confirm_offset_s"), "confirm");
+            setOptions(threshold, unique(base, "confirm_threshold_bps"), "threshold");
+          }}
+        }}
+
+        function filteredRows() {{
+          const needsReverse = strategy.value === "PRE_THEN_REVERSE";
+          const needsConfirm = strategy.value === "PRE_THEN_CONDITIONAL_REVERSE";
+          return selectedBase().filter(row =>
+            matches(row, "stop_bps", stop) &&
+            (!needsReverse || matches(row, "reverse_offset_s", reverse)) &&
+            (!needsConfirm || (
+              matches(row, "confirm_offset_s", confirm) &&
+              matches(row, "confirm_threshold_bps", threshold)
+            ))
+          );
+        }}
+
+        function pct(value) {{ return value == null ? null : Number(value) * 100; }}
+        function render() {{
+          const selected = filteredRows();
+          const visibleRows = selected.filter(row => row.is_valid);
+          const xs = [...new Set(visibleRows.map(row => Number(row.exit_offset_s)))].sort(numericSort);
+          const ys = [...new Set(visibleRows.map(row => Number(row.entry_offset_s)))].sort(numericSort);
+          const xLabels = xs.map(value => `T${{value >= 0 ? "+" : ""}}${{value}}s`);
+          const yLabels = ys.map(value => `T${{value >= 0 ? "+" : ""}}${{value}}s`);
+          const byCell = new Map(visibleRows.map(row => [`${{row.entry_offset_s}}|${{row.exit_offset_s}}`, row]));
+          const z = [];
+          const custom = [];
+          for (const y of ys) {{
+            const zRow = [];
+            const customRow = [];
+            for (const x of xs) {{
+              const row = byCell.get(`${{y}}|${{x}}`);
+              if (!row) {{
+                zRow.push(null);
+                customRow.push(null);
+                continue;
+              }}
+              zRow.push(pct(row.net_return));
+              customRow.push([
+                pct(row.gross_return), pct(row.funding_income), pct(row.fees),
+                row.price_entry, row.price_reverse, row.price_exit,
+                row.stopped ? "yes" : "no", row.stop_phase || "—", row.exit_reason || "—"
+              ]);
+            }}
+            z.push(zRow);
+            custom.push(customRow);
+          }}
+          const validValues = z.flat().filter(value => value != null && Number.isFinite(value));
+          const bound = Math.max(0.1, ...validValues.map(value => Math.abs(value)));
+          const traces = [{{
+            type: "heatmap", x: xLabels, y: yLabels, z, customdata: custom,
+            zmin: -bound, zmax: bound, zmid: 0,
+            colorscale: [[0,"#8b1e3f"],[0.45,"#202635"],[0.5,"#111827"],[0.55,"#1f3b32"],[1,"#2a9d8f"]],
+            colorbar: {{title: "Итог, %", thickness: 16}},
+            xgap: 2, ygap: 2,
+            texttemplate: "%{{z:.2f}}%",
+            textfont: {{size: 12, color: "#f8fafc"}},
+            hoverongaps: false,
+            hovertemplate:
+              "Вход %{{y}} → выход %{{x}}" +
+              "<br>Итог: %{{z:.4f}}%" +
+              "<br>До комиссий, включая funding: %{{customdata[0]:.4f}}%" +
+              "<br>Funding: %{{customdata[1]:.4f}}%" +
+              "<br>Комиссии: %{{customdata[2]:.4f}}%" +
+              "<br>Цена входа: %{{customdata[3]:.8g}}" +
+              "<br>Цена разворота: %{{customdata[4]:.8g}}" +
+              "<br>Цена выхода: %{{customdata[5]:.8g}}" +
+              "<br>Стоп: %{{customdata[6]}} (%{{customdata[7]}})" +
+              "<br>Причина выхода: %{{customdata[8]}}<extra></extra>"
+          }}];
+          get("status").textContent = `Показано рассчитанных вариантов: ${{visibleRows.length}}`;
+          const chartHeight = Math.max(430, Math.min(620, ys.length * 58 + 190));
+          Plotly.react(get("chart"), traces, {{
+            template: "plotly_dark", autosize: true, height: chartHeight,
+            paper_bgcolor: "#0b1020", plot_bgcolor: "#111827",
+            margin: {{l: 125, r: 70, t: 62, b: 105}},
+            title: {{text: `${{strategyLabels[strategy.value] || strategy.value}} · ${{Number(size.value).toLocaleString("en-US")}} USDT`, x: 0.01}},
+            xaxis: {{
+              type: "category", categoryorder: "array", categoryarray: xLabels,
+              title: {{text: "Время выхода относительно funding", standoff: 22}},
+              tickfont: {{size: 12, color: "#cbd5e1"}}, automargin: true,
+              gridcolor: "rgba(255,255,255,0.08)"
+            }},
+            yaxis: {{
+              type: "category", categoryorder: "array", categoryarray: yLabels,
+              title: {{text: "Время входа относительно funding", standoff: 20}},
+              tickfont: {{size: 12, color: "#cbd5e1"}}, automargin: true,
+              gridcolor: "rgba(255,255,255,0.08)"
+            }},
+            hoverlabel: {{bgcolor: "#151c26"}}
+          }}, {{displaylogo: false, responsive: true}});
+        }}
+
+        const strategies = [...new Set(rows.map(row => row.template_name))].sort();
+        setOptions(strategy, strategies, "strategy", initialTemplate);
+        const refreshSizes = () => {{
+          const values = unique(rows.filter(row => row.template_name === strategy.value), "position_size_usd");
+          setOptions(size, values, "size", initialSize);
+        }};
+        strategy.addEventListener("change", () => {{ refreshSizes(); refreshParameterControls(); render(); }});
+        size.addEventListener("change", () => {{ refreshParameterControls(); render(); }});
+        for (const select of [stop, reverse, confirm, threshold]) select.addEventListener("change", render);
+        refreshSizes();
+        refreshParameterControls();
+        render();
+      }})();
+    </script>
+    """
+    return explorer, [
+        "Green cells are profitable after taker fees; red cells are negative.",
+        "Invalid cells have missing snapshots or insufficient saved orderbook depth.",
+    ]
 
 
 def build_report(ctx: EventContext, template_name: str | None, size: float | None) -> str:
@@ -467,7 +640,8 @@ def write_report(ctx: EventContext, html_report: str) -> Path:
     output_dir = settings.project_root / "reports" / "events"
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / f"{event_id}_{symbol}_visual_report.html"
-    output_path.write_text(html_report, encoding="utf-8")
+    clean_html = "\n".join(line.rstrip() for line in html_report.splitlines()) + "\n"
+    output_path.write_text(clean_html, encoding="utf-8", newline="\n")
     return output_path
 
 
@@ -623,6 +797,50 @@ def full_html(ctx: EventContext, body: str) -> str:
     .chart-wrap .plotly-graph-div {{
       width: 100% !important;
     }}
+    .template-explorer {{ padding: 18px 18px 8px; }}
+    .template-controls {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin-bottom: 12px;
+    }}
+    .template-controls label {{
+      display: grid;
+      gap: 6px;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 650;
+      text-transform: uppercase;
+    }}
+    .template-controls label[hidden] {{ display: none; }}
+    .template-controls select {{
+      width: 100%;
+      min-height: 40px;
+      border: 1px solid rgba(255,255,255,0.16);
+      border-radius: 4px;
+      padding: 0 10px;
+      background: #151c26;
+      color: var(--text);
+      font: inherit;
+      text-transform: none;
+    }}
+    .template-guide {{
+      margin: 4px 0 12px;
+      padding: 10px 12px;
+      border-left: 3px solid #2a9d8f;
+      background: rgba(42,157,143,0.08);
+      color: #cbd5e1;
+      font-size: 13px;
+      line-height: 1.5;
+    }}
+    .template-guide strong {{ color: #f8fafc; }}
+    .template-status {{
+      min-height: 22px;
+      color: var(--muted);
+      font-size: 13px;
+      margin-bottom: 2px;
+    }}
+    .template-chart {{ width: 100%; min-height: 430px; }}
     .interpretation {{
       margin-top: 14px;
       padding: 13px 15px;
@@ -781,9 +999,21 @@ def _load_template_results(conn: sqlite3.Connection, event_id: int) -> pd.DataFr
     if not exists:
         return pd.DataFrame()
     return pd.read_sql_query(
-        "SELECT * FROM template_results WHERE event_id = ?",
+        """
+        SELECT *
+        FROM template_results
+        WHERE event_id = ?
+          AND engine_version = (
+              SELECT engine_version
+              FROM template_results
+              WHERE event_id = ?
+              ORDER BY calculated_at_ms DESC
+              LIMIT 1
+          )
+        ORDER BY template_name, position_size_usd, entry_offset_s, exit_offset_s
+        """,
         conn,
-        params=[event_id],
+        params=[event_id, event_id],
     )
 
 

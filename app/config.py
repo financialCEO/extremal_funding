@@ -6,6 +6,7 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SUPPORTED_EXCHANGES = frozenset({"bybit", "okx", "gate"})
 
 
 def _float_env(name: str, default: float) -> float:
@@ -22,6 +23,21 @@ def _int_env(name: str, default: int) -> int:
     return int(raw_value)
 
 
+def _exchange_set_env(name: str, default: str) -> frozenset[str]:
+    raw_value = os.getenv(name, default)
+    exchanges = frozenset(
+        item.strip().lower()
+        for item in raw_value.split(",")
+        if item.strip()
+    )
+    unknown = exchanges - SUPPORTED_EXCHANGES
+    if unknown:
+        raise ValueError(f"{name} contains unsupported exchanges: {sorted(unknown)}")
+    if not exchanges:
+        raise ValueError(f"{name} must contain at least one exchange")
+    return exchanges
+
+
 @dataclass(frozen=True)
 class Settings:
     project_root: Path = PROJECT_ROOT
@@ -29,6 +45,10 @@ class Settings:
     reports_dir: Path = PROJECT_ROOT / "reports"
     db_path: Path = Path(os.getenv("EXTREME_FUNDING_DB", PROJECT_ROOT / "data" / "extreme_funding.sqlite"))
     manual_candidates_path: Path = PROJECT_ROOT / "data" / "manual_candidates.json"
+    enabled_exchanges: frozenset[str] = _exchange_set_env(
+        "ENABLED_EXCHANGES",
+        "bybit,okx",
+    )
 
     bybit_rest_base_url: str = os.getenv("BYBIT_REST_BASE_URL", "https://api.bybit.com")
     bybit_ws_public_linear_url: str = os.getenv(

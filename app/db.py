@@ -110,6 +110,45 @@ class Database:
                     FOREIGN KEY(event_id) REFERENCES funding_events(id)
                 );
 
+                CREATE TABLE IF NOT EXISTS template_results (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id INTEGER NOT NULL,
+                    engine_version TEXT NOT NULL,
+                    template_name TEXT NOT NULL,
+                    position_size_usd REAL NOT NULL,
+                    params_hash TEXT NOT NULL,
+                    params_json TEXT NOT NULL,
+                    entry_offset_s REAL,
+                    exit_offset_s REAL,
+                    reverse_offset_s REAL,
+                    reverse_hold_s REAL,
+                    final_exit_offset_s REAL,
+                    confirm_offset_s REAL,
+                    confirm_threshold_bps REAL,
+                    stop_bps REAL,
+                    price_entry REAL,
+                    price_reverse REAL,
+                    price_exit REAL,
+                    gross_return REAL,
+                    funding_income REAL,
+                    fees REAL,
+                    net_return REAL,
+                    stopped INTEGER NOT NULL DEFAULT 0,
+                    stop_phase TEXT,
+                    exit_reason TEXT,
+                    is_valid INTEGER NOT NULL,
+                    invalid_reason TEXT,
+                    calculated_at_ms INTEGER NOT NULL,
+                    FOREIGN KEY(event_id) REFERENCES funding_events(id),
+                    UNIQUE(
+                        event_id,
+                        engine_version,
+                        template_name,
+                        position_size_usd,
+                        params_hash
+                    )
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_funding_events_status
                     ON funding_events(status, next_funding_ts);
                 CREATE INDEX IF NOT EXISTS idx_funding_events_symbol
@@ -120,6 +159,8 @@ class Database:
                     ON market_snapshots(event_id, ts_local);
                 CREATE INDEX IF NOT EXISTS idx_orderbook_snapshots_event
                     ON orderbook_snapshots(event_id, ts_local);
+                CREATE INDEX IF NOT EXISTS idx_template_results_event
+                    ON template_results(event_id, engine_version, template_name, position_size_usd);
                 """
             )
 
