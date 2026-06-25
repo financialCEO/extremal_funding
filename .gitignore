@@ -6,4 +6,9 @@ __pycache__/
 data/*.sqlite
 data/*.sqlite-shm
 data/*.sqlite-wal
-reports/*.md
+
+for_reasoning/
+
+# Generated report artifacts (root README.md is not ignored)
+reports/**
+!reports/.gitkeep
