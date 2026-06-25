@@ -528,15 +528,108 @@ python -m calculate.backfill_orderbook_metrics --dry-run --limit 5
 
 Подробное назначение файлов и полей: `calculate/README.md`.
 
-## Reasoning Bundle
+## Reasoning Bundle И Index Dashboard
 
-Полный backtest всех `RECORDED` events по трем execution models и notional `500/1000/2000`:
+Это отдельная офлайн-аналитика поверх уже записанной базы. Она не участвует в live-записи, не подключается к биржам и не меняет исходную SQLite-базу.
+
+Обычный путь работы:
 
 ```powershell
+cd 'D:\. PROJECTS\extremal_funding'
 python -m for_reasoning.run_backtest
+python -m for_reasoning.dependency_dashboard
 ```
 
-Код находится в `for_reasoning/`, готовые CSV/JSON и методология сохраняются в `reports/new_reasoning_bundle/`. Исходная SQLite-база и таблица `template_results` не изменяются. Dashboard намеренно не создается: bundle предназначен для передачи reasoning-агенту.
+Первый шаг, `for_reasoning.run_backtest`, читает все `funding_events` со статусом `RECORDED`, применяет стратегии и execution models:
+
+- `fee_only`;
+- `fee_plus_spread`;
+- `fee_plus_spread_plus_impact`.
+
+Результаты сохраняются в:
+
+```text
+reports/new_reasoning_bundle/
+```
+
+Удалять папку перед повторным запуском обычно не нужно. `run_backtest` заново перезаписывает свои основные файлы: `event_trades.csv`, `strategy_results.csv`, `market_quality.csv`, `summary.json` и `README_REASONING.md`. Старые лишние файлы с другими именами, если они были вручную добавлены в эту папку, автоматически не удаляются.
+
+Главные файлы bundle:
+
+- `README_REASONING.md` - методология и краткое описание расчета;
+- `summary.json` - агрегированные выводы;
+- `strategy_results.csv` - одна строка на `strategy + params + exchange + symbol + notional_usd + execution_model`;
+- `event_trades.csv` - одна строка на один рассчитанный event-trade;
+- `market_quality.csv` - качество рынка, spread/impact/depth-признаки.
+
+Эти CSV - не временный мусор. Это основной расчетный слой:
+
+- `event_trades.csv` нужен, чтобы можно было проверять каждую сделку/event отдельно, искать winners/losers, делать outlier-check и validation;
+- `strategy_results.csv` нужен для быстрых агрегатов по стратегиям, биржам, символам, размерам позиции и execution model;
+- `market_quality.csv` нужен как отдельный слой качества рынка: spread, impact, доступность bid/ask/orderbook.
+
+Их можно отдавать reasoning-агенту напрямую, открывать в Excel/Pandas или использовать как источник для следующих отчетов.
+
+Второй шаг, `for_reasoning.dependency_dashboard`, читает готовые CSV из `reports/new_reasoning_bundle/` и строит интерактивный HTML:
+
+```text
+reports/dependency_dashboard/index.html
+```
+
+Дополнительно dashboard сохраняет два производных CSV:
+
+```text
+reports/dependency_dashboard/event_features.csv
+reports/dependency_dashboard/dependency_summary.csv
+```
+
+Они нужны не для нового backtest, а для объяснимости и отладки самого dashboard:
+
+- `event_features.csv` - расширенная таблица признаков для графиков. Она собирает вместе event-level result, funding, spread/impact buckets, normalized path features и cost breakdown. Поэтому файл может быть очень большим;
+- `dependency_summary.csv` - уже сгруппированные зависимости: средний результат по funding buckets, spread buckets, impact buckets, exchange, strategy и другим разрезам.
+
+Если коротко:
+
+```text
+new_reasoning_bundle/*.csv      -> результаты расчетов и источник правды
+dependency_dashboard/*.csv      -> подготовленные данные для index.html
+dependency_dashboard/index.html -> визуальный exploratory dashboard
+```
+
+Открыть файл можно напрямую:
+
+```powershell
+Start-Process .\reports\dependency_dashboard\index.html
+```
+
+Если HTML тяжелый и браузер открывает его медленно, удобнее запустить локальный сервер:
+
+```powershell
+python -m http.server 8765 --bind 127.0.0.1 --directory reports\dependency_dashboard
+```
+
+И открыть:
+
+```text
+http://127.0.0.1:8765/index.html
+```
+
+### Чем `calculate` отличается от `for_reasoning`
+
+`calculate.run_calculations` - рабочий калькулятор для базы и одиночных HTML-отчетов. Он досчитывает orderbook metrics, пишет результаты стратегий в таблицу `template_results` и может пересобрать `reports/events/<event_id>_..._visual_report.html`.
+
+`for_reasoning.run_backtest` - отдельный исследовательский backtest для больших сравнений и передачи данных reasoning-агенту. Он не пишет в `template_results`, не изменяет SQLite и складывает результаты только в CSV/JSON внутри `reports/new_reasoning_bundle/`.
+
+Коротко:
+
+```text
+app.main                    -> записывает market/orderbook данные в SQLite
+calculate.run_calculations  -> считает метрики и template_results для visual_report
+visual.visual_report        -> строит HTML по одному event_id
+visual.market_quality_overview -> строит общий market quality HTML
+for_reasoning.run_backtest  -> создает CSV/JSON bundle для анализа всех recorded events
+for_reasoning.dependency_dashboard -> строит reports/dependency_dashboard/index.html
+```
 
 ## Настройки
 

@@ -4,7 +4,6 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SUPPORTED_EXCHANGES = frozenset({"bybit", "okx", "gate"})
 
@@ -26,9 +25,7 @@ def _int_env(name: str, default: int) -> int:
 def _exchange_set_env(name: str, default: str) -> frozenset[str]:
     raw_value = os.getenv(name, default)
     exchanges = frozenset(
-        item.strip().lower()
-        for item in raw_value.split(",")
-        if item.strip()
+        item.strip().lower() for item in raw_value.split(",") if item.strip()
     )
     unknown = exchanges - SUPPORTED_EXCHANGES
     if unknown:
@@ -43,11 +40,15 @@ class Settings:
     project_root: Path = PROJECT_ROOT
     data_dir: Path = PROJECT_ROOT / "data"
     reports_dir: Path = PROJECT_ROOT / "reports"
-    db_path: Path = Path(os.getenv("EXTREME_FUNDING_DB", PROJECT_ROOT / "data" / "extreme_funding.sqlite"))
+    db_path: Path = Path(
+        os.getenv(
+            "EXTREME_FUNDING_DB", PROJECT_ROOT / "data" / "extreme_funding.sqlite"
+        )
+    )
     manual_candidates_path: Path = PROJECT_ROOT / "data" / "manual_candidates.json"
     enabled_exchanges: frozenset[str] = _exchange_set_env(
         "ENABLED_EXCHANGES",
-        "bybit,okx",
+        "okx",  # add/remove exchanges here
     )
 
     bybit_rest_base_url: str = os.getenv("BYBIT_REST_BASE_URL", "https://api.bybit.com")
@@ -56,13 +57,17 @@ class Settings:
         "wss://stream.bybit.com/v5/public/linear",
     )
     okx_rest_base_url: str = os.getenv("OKX_REST_BASE_URL", "https://www.okx.com")
-    okx_ws_public_url: str = os.getenv("OKX_WS_PUBLIC_URL", "wss://ws.okx.com:8443/ws/v5/public")
+    okx_ws_public_url: str = os.getenv(
+        "OKX_WS_PUBLIC_URL", "wss://ws.okx.com:8443/ws/v5/public"
+    )
     okx_orderbook_channel: str = os.getenv("OKX_ORDERBOOK_CHANNEL", "books")
     gate_ws_public_usdt_url: str = os.getenv(
         "GATE_WS_PUBLIC_USDT_URL",
         "wss://fx-ws.gateio.ws/v4/ws/usdt",
     )
-    gate_rest_base_url: str = os.getenv("GATE_REST_BASE_URL", "https://api.gateio.ws/api/v4")
+    gate_rest_base_url: str = os.getenv(
+        "GATE_REST_BASE_URL", "https://api.gateio.ws/api/v4"
+    )
 
     funding_enter_threshold: float = _float_env("FUNDING_ENTER_THRESHOLD", 0.002)
     funding_exit_threshold: float = _float_env("FUNDING_EXIT_THRESHOLD", 0.001)
@@ -104,9 +109,15 @@ class Settings:
     gate_ws_stale_timeout_s: float = _float_env("GATE_WS_STALE_TIMEOUT_S", 60.0)
     gate_ws_refresh_interval_s: float = _float_env("GATE_WS_REFRESH_INTERVAL_S", 3600.0)
     gate_funding_interval_h: int = _int_env("GATE_FUNDING_INTERVAL_H", 8)
-    gate_contract_metadata_timeout_s: float = _float_env("GATE_CONTRACT_METADATA_TIMEOUT_S", 3.0)
-    gate_contract_metadata_safe_rps: float = _float_env("GATE_CONTRACT_METADATA_SAFE_RPS", 5.0)
-    gate_contract_metadata_refresh_s: float = _float_env("GATE_CONTRACT_METADATA_REFRESH_S", 1800.0)
+    gate_contract_metadata_timeout_s: float = _float_env(
+        "GATE_CONTRACT_METADATA_TIMEOUT_S", 3.0
+    )
+    gate_contract_metadata_safe_rps: float = _float_env(
+        "GATE_CONTRACT_METADATA_SAFE_RPS", 5.0
+    )
+    gate_contract_metadata_refresh_s: float = _float_env(
+        "GATE_CONTRACT_METADATA_REFRESH_S", 1800.0
+    )
     gate_full_refresh_timeout_s: float = _float_env("GATE_FULL_REFRESH_TIMEOUT_S", 60.0)
 
 
