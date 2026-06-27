@@ -6,6 +6,7 @@ __pycache__/
 data/*.sqlite
 data/*.sqlite-shm
 data/*.sqlite-wal
+data/activity_layer.db
 
 for_reasoning/
 

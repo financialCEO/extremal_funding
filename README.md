@@ -715,3 +715,149 @@ python -m app.main
 - Gate `!all` WS не гарантирует мгновенный полный список всех рынков. Он собирает обновления за окно времени `GATE_FULL_REFRESH_TIMEOUT_S`.
 - Gate per-contract REST используется только для найденных кандидатов, чтобы получить точный `funding_next_apply`.
 - Backtest моделирует исполнение по сохраненному стакану, но не учитывает latency, очередь заявок и реальное проскальзывание между snapshots.
+
+## Activity Layer
+
+Отдельный режим в ветке `ActivityLayer`. Он не меняет старую funding-базу и работает параллельно с `python -m app.main`.
+
+Главная идея:
+
+```text
+activity найдено
+→ symbol извлечён
+→ проверили spot + perp/swap
+→ если есть оба — symbol попадает в watchlist и запускается запись
+→ если только spot или только perp — activity сохраняется, но market recording не стартует
+```
+
+Отдельная база:
+
+```text
+data/activity_layer.db
+```
+
+Таблицы:
+
+```text
+activity_events
+activity_symbols
+activity_watchlist
+orderbook_features
+funding_snapshots
+basis_snapshots
+recording_log
+telegram_notifications
+```
+
+Что пишется в MVP:
+
+```text
+perp/swap orderbook features
+funding snapshots
+basis snapshots
+```
+
+Spot orderbook в базу не пишется. Он нужен только как источник `spot_mid` для `basis`.
+
+### Запуск
+
+```powershell
+cd 'd:\. PROJECTS\extremal_funding'
+.\.venv\Scripts\activate
+python -m activity_layer.main
+```
+
+Полезные env:
+
+```text
+ACTIVITY_LAYER_DB=data/activity_layer.db
+ACTIVITY_ENABLED_EXCHANGES=bybit,okx,mexc
+ACTIVITY_HTTP_TIMEOUT_S=30
+ACTIVITY_ANNOUNCEMENT_POLL_INTERVAL_S=3600
+ACTIVITY_INSTRUMENT_REFRESH_INTERVAL_S=300
+ACTIVITY_DAEMON_LOOP_INTERVAL_S=5
+ACTIVITY_TELEGRAM_BOT_TOKEN=
+ACTIVITY_TELEGRAM_CHAT_ID=
+```
+
+Если Telegram env не заданы, уведомления только пишутся в лог.
+
+Daemon поднимает четыре параллельных asyncio-task: `batch_writer`, обновление инструментов (300 с), опрос анонсов (3600 с, первый сразу при старте), sync watchlist → recorder (5 с).
+
+### Источники activity
+
+Подробные ссылки и правила опроса бирж лежат в:
+
+```text
+activity_layer/SOURCES.md
+```
+
+Сейчас реализовано:
+
+```text
+Bybit announcements REST: GET /v5/announcements/index
+OKX Help Center HTML pages
+MEXC announcements REST: GET /api/v3/announcements
+```
+
+### Частоты записи
+
+`normal`:
+
+```text
+orderbook_features: 60 sec
+basis_snapshots: 60 sec
+funding_snapshots: 300 sec
+```
+
+`funding_window` (T-10m → T+10m):
+
+```text
+orderbook_features: 1 sec
+basis_snapshots: 1 sec
+funding_snapshots: 30-60 sec
+```
+
+`listing_launch` (первые 10-30 минут после листинга):
+
+```text
+orderbook_features: 1 sec
+basis_snapshots: 1 sec
+funding_snapshots: 60 sec
+```
+
+### Архитектура записи
+
+```text
+announcement pollers
+→ classifier + instrument resolver
+→ activity_watchlist
+→ recorder loops
+→ queue
+→ RAM buffers
+→ batch writer
+→ activity_layer.db
+```
+
+В MVP market snapshots берутся через REST polling. WebSocket producers можно добавить поверх той же схемы `producer → queue → buffer → DB` без изменения схемы базы.
+
+### Telegram в MVP
+
+Отправляются только 3 типа уведомлений:
+
+```text
+unclassified_activity
+recording_started
+extreme_funding_detected
+```
+
+### Отличие от funding-режима
+
+```text
+app.main                 -> extreme funding around funding timestamp
+activity_layer.main      -> exchange campaigns / listings / trade-to-earn
+extreme_funding.sqlite   -> старая research-база funding recorder
+activity_layer.db        -> новая база activity layer
+```
+
+Подробный changelog первой реализации: `ACTIVITY_LAYER_CHANGELOG.md`.
