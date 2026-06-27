@@ -10,6 +10,7 @@ from activity_layer.models import (
     BasisSnapshotRow,
     FundingSnapshotRow,
     OrderbookFeatureRow,
+    OrderbookSnapshotRawRow,
     ResolvedInstrument,
 )
 from app.utils import now_ms
@@ -110,6 +111,18 @@ class ActivityDatabase:
                     FOREIGN KEY(activity_symbol_id) REFERENCES activity_symbols(id)
                 );
 
+                CREATE TABLE IF NOT EXISTS orderbook_snapshots_raw (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    activity_symbol_id INTEGER NOT NULL,
+                    ts INTEGER NOT NULL,
+                    exchange TEXT NOT NULL,
+                    raw_bids_json TEXT NOT NULL,
+                    raw_asks_json TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    FOREIGN KEY(activity_symbol_id) REFERENCES activity_symbols(id)
+                );
+
                 CREATE TABLE IF NOT EXISTS funding_snapshots (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     activity_symbol_id INTEGER NOT NULL,
@@ -168,6 +181,7 @@ class ActivityDatabase:
                 CREATE INDEX IF NOT EXISTS idx_activity_symbols_status ON activity_symbols(status);
                 CREATE INDEX IF NOT EXISTS idx_activity_watchlist_status ON activity_watchlist(recording_status);
                 CREATE INDEX IF NOT EXISTS idx_orderbook_features_symbol_ts ON orderbook_features(activity_symbol_id, ts);
+                CREATE INDEX IF NOT EXISTS idx_orderbook_raw_symbol_ts ON orderbook_snapshots_raw(activity_symbol_id, ts);
                 CREATE INDEX IF NOT EXISTS idx_funding_snapshots_symbol_ts ON funding_snapshots(activity_symbol_id, ts);
                 CREATE INDEX IF NOT EXISTS idx_basis_snapshots_symbol_ts ON basis_snapshots(activity_symbol_id, ts);
                 """
@@ -499,6 +513,33 @@ class ActivityDatabase:
                     depth_bid_25bps, depth_ask_25bps, impact_buy_500, impact_sell_500,
                     impact_buy_1000, impact_sell_1000, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                payload,
+            )
+
+    def insert_orderbook_snapshots_raw_batch(self, rows: list[OrderbookSnapshotRawRow]) -> None:
+        if not rows:
+            return
+        created_at = now_ms()
+        payload = [
+            (
+                row.activity_symbol_id,
+                row.ts,
+                row.exchange,
+                row.raw_bids_json,
+                row.raw_asks_json,
+                row.source,
+                created_at,
+            )
+            for row in rows
+        ]
+        with self.connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO orderbook_snapshots_raw (
+                    activity_symbol_id, ts, exchange, raw_bids_json, raw_asks_json,
+                    source, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 payload,
             )

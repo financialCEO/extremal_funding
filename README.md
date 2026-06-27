@@ -743,6 +743,7 @@ activity_events
 activity_symbols
 activity_watchlist
 orderbook_features
+orderbook_snapshots_raw
 funding_snapshots
 basis_snapshots
 recording_log
@@ -752,7 +753,7 @@ telegram_notifications
 Что пишется в MVP:
 
 ```text
-perp/swap orderbook features
+perp/swap orderbook features + raw snapshots (top-N bids/asks)
 funding snapshots
 basis snapshots
 ```
@@ -776,6 +777,15 @@ ACTIVITY_HTTP_TIMEOUT_S=30
 ACTIVITY_ANNOUNCEMENT_POLL_INTERVAL_S=3600
 ACTIVITY_INSTRUMENT_REFRESH_INTERVAL_S=300
 ACTIVITY_DAEMON_LOOP_INTERVAL_S=5
+ACTIVITY_WS_WARMUP_BEFORE_S=20
+ACTIVITY_WS_RECONNECT_INITIAL_S=3
+ACTIVITY_WS_RECONNECT_MAX_S=30
+BYBIT_WS_PUBLIC_LINEAR_URL=wss://stream.bybit.com/v5/public/linear
+OKX_WS_PUBLIC_URL=wss://ws.okx.com:8443/ws/v5/public
+OKX_ORDERBOOK_CHANNEL=books
+MEXC_FUTURES_WS_URL=wss://contract.mexc.com/edge
+MEXC_SPOT_WS_URL=wss://wbs-api.mexc.com/ws
+ACTIVITY_MEXC_WS_MAX_SUBS_PER_CONNECTION=30
 ACTIVITY_TELEGRAM_BOT_TOKEN=
 ACTIVITY_TELEGRAM_CHAT_ID=
 ```
@@ -839,7 +849,50 @@ announcement pollers
 → activity_layer.db
 ```
 
-В MVP market snapshots берутся через REST polling. WebSocket producers можно добавить поверх той же схемы `producer → queue → buffer → DB` без изменения схемы базы.
+### WebSocket hybrid (market data)
+
+Гибрид REST + WebSocket (`activity_layer/market/`). WS держит последний стакан/котировку в RAM; в SQLite пишется **resample** по интервалу mode — не каждый push.
+
+**Transport по mode (`recorder._resolve_transport`):**
+
+| Mode | Orderbook / perp_mid | Spot (basis) | Funding |
+|------|----------------------|--------------|---------|
+| `normal` | REST, 60 s | REST | REST |
+| `listing_launch`, `funding_window` | **WS**, 1 s | WS¹ / REST² | REST |
+| `ws_warmup` (за 20 s до funding window) | connect WS, чтение **REST** | REST | REST |
+
+¹ MEXC и OKX: spot bid/ask для basis — **WS** (MEXC protobuf `bookTicker`, OKX channel `tickers` на том же conn, что `books`).  
+² Bybit spot — REST (`/v5/market/tickers`).
+
+**Биржи (perp orderbook по WS):**
+
+```text
+Bybit  — wss://stream.bybit.com/v5/public/linear  (orderbook.{depth}.{symbol})
+OKX    — wss://ws.okx.com:8443/ws/v5/public       (books + tickers для spot basis)
+MEXC   — wss://contract.mexc.com/edge             (futures depth JSON)
+MEXC   — wss://wbs-api.mexc.com/ws                  (spot bookTicker protobuf, только basis)
+```
+
+**Поведение:**
+
+- Shared `WsPool`: одно соединение на Bybit/OKX; MEXC — shard'ы до 30 подписок на conn (futures и spot отдельно).
+- Reconnect с backoff; при disconnect — gap в `recording_log` (`reason: ws_disconnect`), без REST fallback 1/s в fast mode.
+- REST fallback для spot — только если WS-котировка ещё не пришла (OKX/MEXC).
+- `RestProvider` — `RateLimiterRegistry` (bybit/okx/mexc spot+futures); MEXC по умолчанию **10 req/s** на bucket.
+- Сырые top-N уровней стакана — `orderbook_snapshots_raw` (`source`: `rest` | `ws`); агрегаты — `orderbook_features`.
+
+**Модули:**
+
+```text
+activity_layer/market/ws_pool.py   — подписки, _books, shutdown
+activity_layer/market/ws_loop.py   — multiplex recv / stop / resubscribe
+activity_layer/market/ws_bybit.py
+activity_layer/market/ws_okx.py
+activity_layer/market/ws_mexc.py
+exchanges/                         — WS clients + message parsers
+```
+
+Funding snapshots **всегда** через REST (`/market/tickers`, `/public/funding-rate` и т.д.) — отдельно от WS pool.
 
 ### Telegram в MVP
 

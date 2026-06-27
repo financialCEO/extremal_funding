@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
+from typing import Literal
 
 from activity_layer.batch_writer import ActivityBatchWriter
 from activity_layer.config import ActivitySettings
 from activity_layer.db import ActivityDatabase
-from activity_layer.market_data import MarketDataFetcher, gather_basis
+from activity_layer.market import MarketDataLayer, gather_basis
 from activity_layer.models import BasisSnapshotRow, FundingSnapshotRow, MarketSample, OrderbookFeatureRow
 from activity_layer.telegram_notifier import TelegramNotifier
 from app.utils import now_ms, parse_float
@@ -41,7 +43,7 @@ class ActivityRecorder:
         self.db = db
         self.writer = writer
         self.notifier = notifier
-        self.fetcher = MarketDataFetcher(settings)
+        self.market = MarketDataLayer(settings, db)
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._next_funding_time: dict[int, int | None] = {}
         self._listing_started_at: dict[int, int] = {}
@@ -56,6 +58,7 @@ class ActivityRecorder:
         for watchlist_id, task in list(self._tasks.items()):
             if watchlist_id not in active_ids:
                 task.cancel()
+                await self.market.release_ws(watchlist_id)
                 self._tasks.pop(watchlist_id, None)
                 self._targets.pop(watchlist_id, None)
                 self._synced_mode.pop(watchlist_id, None)
@@ -144,6 +147,7 @@ class ActivityRecorder:
             self.db.update_watchlist_status(target.watchlist_id, recording_status="failed")
             self.db.complete_recording_log(log_id, recording_status="failed")
         finally:
+            await self.market.release_ws(target.watchlist_id)
             self._tasks.pop(target.watchlist_id, None)
             self._stop_events.pop(target.watchlist_id, None)
             self._finalized.pop(target.watchlist_id, None)
@@ -159,14 +163,34 @@ class ActivityRecorder:
                 return
             mode = self._resolve_mode(target)
             interval = self._orderbook_interval(mode)
+            transport = self._resolve_transport(target)
+            if transport in ("ws", "ws_warmup"):
+                await self.market.ensure_ws(target, log_id)
+            read_transport: Literal["rest", "ws", "ws_warmup"] = (
+                "rest" if transport == "ws_warmup" else transport
+            )
             ts = now_ms()
-            features = await self.fetcher.build_feature_payload(
+            t0 = time.perf_counter()
+            tick = await self.market.build_orderbook_tick(
                 activity_symbol_id=target.activity_symbol_id,
                 ts=ts,
                 exchange=target.exchange,
                 perp_symbol=target.perp_symbol,
+                transport=read_transport,
             )
-            row = OrderbookFeatureRow(
+            compute_ms = (time.perf_counter() - t0) * 1000
+            if compute_ms > interval * 1000 * self.settings.ws_compute_warn_ratio:
+                logger.warning(
+                    "Orderbook tick slow watchlist_id=%s %s/%s compute_ms=%.1f interval=%.1fs",
+                    target.watchlist_id,
+                    target.exchange,
+                    target.base_symbol,
+                    compute_ms,
+                    interval,
+                )
+            features = tick.features
+            raw_row = tick.raw_row
+            feature_row = OrderbookFeatureRow(
                 activity_symbol_id=target.activity_symbol_id,
                 ts=ts,
                 exchange=target.exchange,
@@ -181,7 +205,8 @@ class ActivityRecorder:
                 impact_buy_1000=parse_float(features.get("impact_buy_1000")),
                 impact_sell_1000=parse_float(features.get("impact_sell_1000")),
             )
-            await self.writer.enqueue(MarketSample(kind="orderbook", row=row))
+            await self.writer.enqueue(MarketSample(kind="orderbook_raw", row=raw_row))
+            await self.writer.enqueue(MarketSample(kind="orderbook", row=feature_row))
             self.db.touch_recording_log(log_id)
             if await self._check_and_finalize(target, log_id):
                 return
@@ -193,12 +218,19 @@ class ActivityRecorder:
                 return
             mode = self._resolve_mode(target)
             interval = self._basis_interval(mode)
+            transport = self._resolve_transport(target)
+            if transport in ("ws", "ws_warmup"):
+                await self.market.ensure_ws(target, log_id)
+            read_transport: Literal["rest", "ws", "ws_warmup"] = (
+                "rest" if transport == "ws_warmup" else transport
+            )
             ts = now_ms()
             spot_mid, perp_mid, basis, basis_bps = await gather_basis(
-                self.fetcher,
+                self.market,
                 target.exchange,
                 target.spot_symbol,
                 target.perp_symbol,
+                transport=read_transport,
             )
             row = BasisSnapshotRow(
                 activity_symbol_id=target.activity_symbol_id,
@@ -222,7 +254,7 @@ class ActivityRecorder:
             mode = self._resolve_mode(target)
             interval = self._funding_interval(mode)
             ts = now_ms()
-            funding_rate, next_funding_time, _ = await self.fetcher.fetch_funding(
+            funding_rate, next_funding_time, _ = await self.market.fetch_funding(
                 target.exchange,
                 target.perp_symbol,
             )
@@ -314,6 +346,32 @@ class ActivityRecorder:
             await asyncio.wait_for(event.wait(), timeout=seconds)
         except TimeoutError:
             return
+
+    def _supports_ws(self, exchange: str) -> bool:
+        return exchange in ("bybit", "okx", "mexc")
+
+    def _should_warmup_ws(self, target: WatchlistTarget) -> bool:
+        if not self._supports_ws(target.exchange):
+            return False
+        if self._resolve_mode(target) != "normal":
+            return False
+        next_funding = self._next_funding_time.get(target.watchlist_id)
+        if next_funding is None:
+            return False
+        funding_window_start = next_funding - int(self.settings.funding_window_before_s * 1000)
+        warmup_start = funding_window_start - int(self.settings.ws_warmup_before_s * 1000)
+        now = now_ms()
+        return warmup_start <= now < funding_window_start
+
+    def _resolve_transport(self, target: WatchlistTarget) -> Literal["rest", "ws", "ws_warmup"]:
+        if not self._supports_ws(target.exchange):
+            return "rest"
+        mode = self._resolve_mode(target)
+        if mode in ("listing_launch", "funding_window"):
+            return "ws"
+        if self._should_warmup_ws(target):
+            return "ws_warmup"
+        return "rest"
 
     def _resolve_mode(self, target: WatchlistTarget) -> str:
         if target.activity_type == "unclassified":

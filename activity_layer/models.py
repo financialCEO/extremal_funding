@@ -93,6 +93,16 @@ class ResolvedInstrument:
 
 
 @dataclass(slots=True)
+class OrderbookSnapshotRawRow:
+    activity_symbol_id: int
+    ts: int
+    exchange: str
+    raw_bids_json: str
+    raw_asks_json: str
+    source: str
+
+
+@dataclass(slots=True)
 class OrderbookFeatureRow:
     activity_symbol_id: int
     ts: int
@@ -132,5 +142,5 @@ class BasisSnapshotRow:
 @dataclass(slots=True)
 class MarketSample:
     kind: str
-    row: OrderbookFeatureRow | FundingSnapshotRow | BasisSnapshotRow
+    row: OrderbookFeatureRow | OrderbookSnapshotRawRow | FundingSnapshotRow | BasisSnapshotRow
     extra: dict[str, Any] | None = None

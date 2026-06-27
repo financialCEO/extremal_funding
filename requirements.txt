@@ -3,4 +3,5 @@ loguru>=0.7.2
 orjson>=3.10.0
 pandas>=2.2.0
 plotly>=5.22.0
+protobuf>=5.27.0
 websockets>=12.0

@@ -85,9 +85,26 @@ class ActivitySettings:
     extreme_funding_threshold: float = _float_env("ACTIVITY_EXTREME_FUNDING_THRESHOLD", 0.01)
 
     bybit_rest_base_url: str = os.getenv("BYBIT_REST_BASE_URL", "https://api.bybit.com")
+    bybit_ws_public_linear_url: str = os.getenv(
+        "BYBIT_WS_PUBLIC_LINEAR_URL",
+        "wss://stream.bybit.com/v5/public/linear",
+    )
     okx_rest_base_url: str = os.getenv("OKX_REST_BASE_URL", "https://www.okx.com")
+    okx_ws_public_url: str = os.getenv(
+        "OKX_WS_PUBLIC_URL",
+        "wss://ws.okx.com:8443/ws/v5/public",
+    )
+    okx_orderbook_channel: str = os.getenv("OKX_ORDERBOOK_CHANNEL", "books")
     mexc_rest_base_url: str = os.getenv("MEXC_REST_BASE_URL", "https://api.mexc.com")
     mexc_futures_base_url: str = os.getenv("MEXC_FUTURES_BASE_URL", "https://contract.mexc.com")
+    mexc_futures_ws_url: str = os.getenv(
+        "MEXC_FUTURES_WS_URL",
+        "wss://contract.mexc.com/edge",
+    )
+    mexc_spot_ws_url: str = os.getenv(
+        "MEXC_SPOT_WS_URL",
+        "wss://wbs-api.mexc.com/ws",
+    )
 
     bybit_announcements_locale: str = os.getenv("BYBIT_ANNOUNCEMENTS_LOCALE", "en-US")
 
@@ -96,8 +113,19 @@ class ActivitySettings:
 
     bybit_safe_rps: float = _float_env("BYBIT_SAFE_RPS", 20.0)
     okx_public_safe_rps: float = _float_env("OKX_PUBLIC_SAFE_RPS", 8.0)
-    mexc_safe_rps: float = _float_env("MEXC_SAFE_RPS", 2.0)
-    mexc_futures_safe_rps: float = _float_env("MEXC_FUTURES_SAFE_RPS", 4.0)
+    okx_funding_safe_rps: float = _float_env("OKX_FUNDING_SAFE_RPS", 4.0)
+    mexc_safe_rps: float = _float_env("MEXC_SAFE_RPS", 10.0)
+    mexc_futures_safe_rps: float = _float_env("MEXC_FUTURES_SAFE_RPS", 10.0)
+
+    orderbook_raw_depth: int = _int_env("ACTIVITY_ORDERBOOK_RAW_DEPTH", 50)
+    ws_compute_warn_ratio: float = _float_env("ACTIVITY_WS_COMPUTE_WARN_RATIO", 0.8)
+    ws_warmup_before_s: float = _float_env("ACTIVITY_WS_WARMUP_BEFORE_S", 20.0)
+    ws_reconnect_initial_s: float = _float_env("ACTIVITY_WS_RECONNECT_INITIAL_S", 3.0)
+    ws_reconnect_max_s: float = _float_env("ACTIVITY_WS_RECONNECT_MAX_S", 30.0)
+    ws_okx_ping_interval_s: float = _float_env("ACTIVITY_WS_OKX_PING_INTERVAL_S", 15.0)
+    ws_okx_stale_timeout_s: float = _float_env("ACTIVITY_WS_OKX_STALE_TIMEOUT_S", 30.0)
+    mexc_ws_max_subs_per_connection: int = _int_env("ACTIVITY_MEXC_WS_MAX_SUBS_PER_CONNECTION", 30)
+    mexc_ws_ping_interval_s: float = _float_env("ACTIVITY_MEXC_WS_PING_INTERVAL_S", 15.0)
 
 
 settings = ActivitySettings()
