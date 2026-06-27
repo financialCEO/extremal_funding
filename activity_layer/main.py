@@ -11,9 +11,9 @@ from activity_layer.batch_writer import ActivityBatchWriter
 from activity_layer.classifier import classify_activity
 from activity_layer.config import settings
 from activity_layer.db import ActivityDatabase
-from activity_layer.exchanges.bybit_announcements import BybitAnnouncementClient
-from activity_layer.exchanges.mexc_announcements import MexcAnnouncementClient
-from activity_layer.exchanges.okx_announcements import OkxAnnouncementClient
+from activity_layer.exchange_announcements.bybit_announcements import BybitAnnouncementClient
+from activity_layer.exchange_announcements.mexc_announcements import MexcAnnouncementClient
+from activity_layer.exchange_announcements.okx_announcements import OkxAnnouncementClient
 from activity_layer.instrument_resolver import InstrumentResolver
 from activity_layer.models import RawActivity, ResolvedInstrument
 from activity_layer.recorder import ActivityRecorder, WatchlistTarget
