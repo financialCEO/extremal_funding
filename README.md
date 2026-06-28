@@ -794,6 +794,30 @@ ACTIVITY_TELEGRAM_CHAT_ID=
 
 Daemon поднимает четыре параллельных asyncio-task: `batch_writer`, обновление инструментов (300 с), опрос анонсов (3600 с, первый сразу при старте), sync watchlist → recorder (5 с).
 
+### Graceful shutdown (Ctrl+C)
+
+При остановке (`Ctrl+C`, SIGINT) daemon не обрывает запись мгновенно. Порядок в `main._graceful_shutdown()`:
+
+```text
+1. recorder.shutdown()  — дождаться активных recording task'ов
+2. writer.shutdown()    — drain queue → flush buffers → commit в БД
+3. stop_event + cancel фоновых loop'ов (instruments, announcements, watchlist sync)
+```
+
+**Recorder может ждать долго.** `ActivityRecorder.shutdown()` вызывает `asyncio.gather` по всем `_record_symbol` task'ам и не делает `task.cancel()`. Каждый task завершается только когда сработает `_stop_reason`:
+
+| Тип activity | Когда запись останавливается |
+|--------------|------------------------------|
+| `listing` | Истекло окно `listing_launch` с момента `recording_started` (по умолчанию **30 мин**, `ACTIVITY_LISTING_LAUNCH_DURATION_S=1800`) |
+| campaign / trade-to-earn | `end_time` activity в прошлом |
+| Уже завершённый символ | Task уже не в `_tasks` — shutdown проходит сразу |
+
+Пока запись идёт, loop'ы продолжают tick'и с интервалами текущего mode (`listing_launch` / `funding_window` — orderbook+basis **1 с**, funding **30–60 с**; `normal` — до **60/300 с**). Новые samples попадают в queue и будут дописаны на шаге 2.
+
+**Практически:** если остановить daemon сразу после старта записи листинга, shutdown может занять до ~30 минут (остаток окна `listing_launch`), а не секунды. Для campaign — до наступления `end_time`. Hard kill (закрытие терминала / выключение ПК) — данные в RAM могут не попасть в БД; это осознанное ограничение (см. AL-012).
+
+После завершения recorder'а `batch_writer` дописывает queue и buffers одной транзакцией (`insert_market_batch`) с retry.
+
 ### Источники activity
 
 Подробные ссылки и правила опроса бирж лежат в:

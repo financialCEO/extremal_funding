@@ -482,6 +482,108 @@ class ActivityDatabase:
                 (activity_id, activity_symbol_id, exchange, notification_type, message, now_ms()),
             )
 
+    def insert_market_batch(
+        self,
+        orderbook_rows: list[OrderbookFeatureRow],
+        orderbook_raw_rows: list[OrderbookSnapshotRawRow],
+        funding_rows: list[FundingSnapshotRow],
+        basis_rows: list[BasisSnapshotRow],
+    ) -> None:
+        if not orderbook_rows and not orderbook_raw_rows and not funding_rows and not basis_rows:
+            return
+        created_at = now_ms()
+        with self.connect() as conn:
+            if orderbook_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO orderbook_features (
+                        activity_symbol_id, ts, exchange, best_bid, best_ask, mid, spread_bps,
+                        depth_bid_25bps, depth_ask_25bps, impact_buy_500, impact_sell_500,
+                        impact_buy_1000, impact_sell_1000, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            row.activity_symbol_id,
+                            row.ts,
+                            row.exchange,
+                            row.best_bid,
+                            row.best_ask,
+                            row.mid,
+                            row.spread_bps,
+                            row.depth_bid_25bps,
+                            row.depth_ask_25bps,
+                            row.impact_buy_500,
+                            row.impact_sell_500,
+                            row.impact_buy_1000,
+                            row.impact_sell_1000,
+                            created_at,
+                        )
+                        for row in orderbook_rows
+                    ],
+                )
+            if orderbook_raw_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO orderbook_snapshots_raw (
+                        activity_symbol_id, ts, exchange, raw_bids_json, raw_asks_json,
+                        source, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            row.activity_symbol_id,
+                            row.ts,
+                            row.exchange,
+                            row.raw_bids_json,
+                            row.raw_asks_json,
+                            row.source,
+                            created_at,
+                        )
+                        for row in orderbook_raw_rows
+                    ],
+                )
+            if funding_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO funding_snapshots (
+                        activity_symbol_id, ts, exchange, funding_rate, next_funding_time, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            row.activity_symbol_id,
+                            row.ts,
+                            row.exchange,
+                            row.funding_rate,
+                            row.next_funding_time,
+                            created_at,
+                        )
+                        for row in funding_rows
+                    ],
+                )
+            if basis_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO basis_snapshots (
+                        activity_symbol_id, ts, exchange, spot_mid, perp_mid, basis, basis_bps, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            row.activity_symbol_id,
+                            row.ts,
+                            row.exchange,
+                            row.spot_mid,
+                            row.perp_mid,
+                            row.basis,
+                            row.basis_bps,
+                            created_at,
+                        )
+                        for row in basis_rows
+                    ],
+                )
+
     def insert_orderbook_features_batch(self, rows: list[OrderbookFeatureRow]) -> None:
         if not rows:
             return

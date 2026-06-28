@@ -220,17 +220,18 @@
 
 ### AL-012 — Batch writer теряет rows при ошибке и shutdown
 
-- **Статус:** `open`
+- **Статус:** `done`
 - **Приоритет:** `P1`
 - **Контекст:** `activity_layer/batch_writer.py` (`_consumer`, `_flusher`, `_flush`) и shutdown в `activity_layer/main.py`.
 - **Проблемы:** buffers очищаются до успешной записи; четыре таблицы пишутся отдельными транзакциями; consumer прекращает работу с непустой queue; daemon сразу отменяет writer task без drain/final flush.
 - **Подтверждено тестами:** воспроизведены потеря элемента в queue при stop и потеря funding buffer при искусственной ошибке записи raw orderbook.
-- **Что исправить:**
-  1. Сначала остановить recorder producers, затем дождаться `queue.join()`, передать sentinel, завершить consumer и final flush.
-  2. Удалять rows из buffers только после успешного commit; при transient error сохранять их для retry с backoff.
-  3. Сделать одну атомарную DB-операцию market batch через один connection/transaction либо явно определить допустимую частичность.
-  4. Не делать `task.cancel()` writer до завершения drain/flush.
-  5. Добавить тесты stop с непустой queue/buffers, ошибки каждого insert и успешного retry.
+- **Реализовано (2026-06):**
+  - `ActivityBatchWriter.shutdown()` — `queue.join()` → sentinel → final `_flush_all()`;
+  - `ActivityRecorder.shutdown()` + `main._graceful_shutdown()` — recorders stop → writer drain → `stop_event` → без cancel writer до drain;
+  - buffers pop **после** успешного `insert_market_batch`; retry с exponential backoff (5 попыток);
+  - `db.insert_market_batch()` — одна SQLite-транзакция на batch (4 таблицы);
+  - тесты: `tests/activity_layer/test_batch_writer.py`.
+- **Ограничение:** hard kill / power loss — потеря данных в RAM (осознанно, без persistent queue).
 - **Критерий готовности:** после graceful shutdown число enqueue rows равно числу строк БД; injected DB failure не удаляет rows и не оставляет непредусмотренный partial batch.
 
 ---

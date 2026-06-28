@@ -16,6 +16,10 @@ from activity_layer.models import (
 
 logger = logging.getLogger(__name__)
 
+_FLUSH_MAX_RETRIES = 5
+_FLUSH_RETRY_INITIAL_S = 0.5
+_FLUSH_RETRY_MAX_S = 8.0
+
 
 class ActivityBatchWriter:
     def __init__(self, settings: ActivitySettings, db: ActivityDatabase) -> None:
@@ -26,74 +30,142 @@ class ActivityBatchWriter:
         self._orderbook_raw_buffer: list[OrderbookSnapshotRawRow] = []
         self._funding_buffer: list[FundingSnapshotRow] = []
         self._basis_buffer: list[BasisSnapshotRow] = []
+        self._flush_lock = asyncio.Lock()
+        self._shutdown_lock = asyncio.Lock()
+        self._shutdown_done = False
+        self._consumer_task: asyncio.Task[None] | None = None
 
     async def start(self, stop_event: asyncio.Event) -> None:
-        consumer = asyncio.create_task(self._consumer(stop_event))
-        flusher = asyncio.create_task(self._flusher(stop_event))
-        await asyncio.gather(consumer, flusher)
+        self._consumer_task = asyncio.create_task(self._consumer())
+        try:
+            while not stop_event.is_set():
+                await asyncio.sleep(self.settings.flush_every_sec)
+                await self._flush_once()
+            await self._flush_once()
+        finally:
+            if not self._shutdown_done:
+                await self.shutdown()
 
     async def enqueue(self, sample: MarketSample) -> None:
         await self._queue.put(sample)
 
-    async def _consumer(self, stop_event: asyncio.Event) -> None:
-        while not stop_event.is_set():
+    async def shutdown(self) -> None:
+        async with self._shutdown_lock:
+            if self._shutdown_done:
+                return
+            await self._queue.join()
+            if self._consumer_task is not None and not self._consumer_task.done():
+                await self._queue.put(None)
+                await self._consumer_task
+            await self._flush_all()
+            self._shutdown_done = True
+            logger.info("Activity batch writer shutdown complete")
+
+    async def _consumer(self) -> None:
+        while True:
+            sample = await self._queue.get()
             try:
-                sample = await asyncio.wait_for(self._queue.get(), timeout=1.0)
-            except TimeoutError:
-                continue
-            if sample is None:
+                if sample is None:
+                    return
+                if sample.kind == "orderbook":
+                    self._orderbook_buffer.append(sample.row)  # type: ignore[arg-type]
+                elif sample.kind == "orderbook_raw":
+                    self._orderbook_raw_buffer.append(sample.row)  # type: ignore[arg-type]
+                elif sample.kind == "funding":
+                    self._funding_buffer.append(sample.row)  # type: ignore[arg-type]
+                elif sample.kind == "basis":
+                    self._basis_buffer.append(sample.row)  # type: ignore[arg-type]
+            finally:
                 self._queue.task_done()
+
+    async def _flush_once(self) -> None:
+        async with self._flush_lock:
+            max_rows = self.settings.flush_max_rows
+            orderbook_rows = self._orderbook_buffer[:max_rows]
+            orderbook_raw_rows = self._orderbook_raw_buffer[:max_rows]
+            funding_rows = self._funding_buffer[:max_rows]
+            basis_rows = self._basis_buffer[:max_rows]
+            if not orderbook_rows and not orderbook_raw_rows and not funding_rows and not basis_rows:
+                return
+            try:
+                await self._write_batch_with_retry(
+                    orderbook_rows,
+                    orderbook_raw_rows,
+                    funding_rows,
+                    basis_rows,
+                )
+            except Exception:
+                logger.exception(
+                    "Activity batch flush failed after %s retries; rows kept in buffers",
+                    _FLUSH_MAX_RETRIES,
+                )
+                return
+            self._orderbook_buffer = self._orderbook_buffer[len(orderbook_rows) :]
+            self._orderbook_raw_buffer = self._orderbook_raw_buffer[len(orderbook_raw_rows) :]
+            self._funding_buffer = self._funding_buffer[len(funding_rows) :]
+            self._basis_buffer = self._basis_buffer[len(basis_rows) :]
+            logger.info(
+                "Activity batch flush: orderbook=%s orderbook_raw=%s funding=%s basis=%s",
+                len(orderbook_rows),
+                len(orderbook_raw_rows),
+                len(funding_rows),
+                len(basis_rows),
+            )
+
+    async def _flush_all(self) -> None:
+        while self._has_buffer_data():
+            await self._flush_once()
+            if self._has_buffer_data():
+                pending = (
+                    len(self._orderbook_buffer)
+                    + len(self._orderbook_raw_buffer)
+                    + len(self._funding_buffer)
+                    + len(self._basis_buffer)
+                )
+                logger.warning(
+                    "Activity batch flush stopped with %s rows still buffered after failed write",
+                    pending,
+                )
                 break
-            if sample.kind == "orderbook":
-                self._orderbook_buffer.append(sample.row)  # type: ignore[arg-type]
-            elif sample.kind == "orderbook_raw":
-                self._orderbook_raw_buffer.append(sample.row)  # type: ignore[arg-type]
-            elif sample.kind == "funding":
-                self._funding_buffer.append(sample.row)  # type: ignore[arg-type]
-            elif sample.kind == "basis":
-                self._basis_buffer.append(sample.row)  # type: ignore[arg-type]
-            self._queue.task_done()
 
-    async def _flusher(self, stop_event: asyncio.Event) -> None:
-        while not stop_event.is_set():
-            await asyncio.sleep(self.settings.flush_every_sec)
-            await self._flush()
-        await self._flush()
-
-    async def _flush(self) -> None:
-        orderbook_rows = self._orderbook_buffer[: self.settings.flush_max_rows]
-        orderbook_raw_rows = self._orderbook_raw_buffer[: self.settings.flush_max_rows]
-        funding_rows = self._funding_buffer[: self.settings.flush_max_rows]
-        basis_rows = self._basis_buffer[: self.settings.flush_max_rows]
-        if not orderbook_rows and not orderbook_raw_rows and not funding_rows and not basis_rows:
-            return
-        self._orderbook_buffer = self._orderbook_buffer[len(orderbook_rows) :]
-        self._orderbook_raw_buffer = self._orderbook_raw_buffer[len(orderbook_raw_rows) :]
-        self._funding_buffer = self._funding_buffer[len(funding_rows) :]
-        self._basis_buffer = self._basis_buffer[len(basis_rows) :]
-        await asyncio.to_thread(
-            self._write_sync,
-            orderbook_rows,
-            orderbook_raw_rows,
-            funding_rows,
-            basis_rows,
-        )
-        logger.info(
-            "Activity batch flush: orderbook=%s orderbook_raw=%s funding=%s basis=%s",
-            len(orderbook_rows),
-            len(orderbook_raw_rows),
-            len(funding_rows),
-            len(basis_rows),
+    def _has_buffer_data(self) -> bool:
+        return bool(
+            self._orderbook_buffer
+            or self._orderbook_raw_buffer
+            or self._funding_buffer
+            or self._basis_buffer
         )
 
-    def _write_sync(
+    async def _write_batch_with_retry(
         self,
         orderbook_rows: list[OrderbookFeatureRow],
         orderbook_raw_rows: list[OrderbookSnapshotRawRow],
         funding_rows: list[FundingSnapshotRow],
         basis_rows: list[BasisSnapshotRow],
     ) -> None:
-        self.db.insert_orderbook_features_batch(orderbook_rows)
-        self.db.insert_orderbook_snapshots_raw_batch(orderbook_raw_rows)
-        self.db.insert_funding_snapshots_batch(funding_rows)
-        self.db.insert_basis_snapshots_batch(basis_rows)
+        delay = _FLUSH_RETRY_INITIAL_S
+        last_error: Exception | None = None
+        for attempt in range(1, _FLUSH_MAX_RETRIES + 1):
+            try:
+                await asyncio.to_thread(
+                    self.db.insert_market_batch,
+                    orderbook_rows,
+                    orderbook_raw_rows,
+                    funding_rows,
+                    basis_rows,
+                )
+                return
+            except Exception as exc:
+                last_error = exc
+                if attempt >= _FLUSH_MAX_RETRIES:
+                    break
+                logger.warning(
+                    "Activity batch flush attempt %s/%s failed: %s",
+                    attempt,
+                    _FLUSH_MAX_RETRIES,
+                    exc,
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, _FLUSH_RETRY_MAX_S)
+        if last_error is not None:
+            raise last_error

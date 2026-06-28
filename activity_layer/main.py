@@ -78,20 +78,31 @@ class ActivityDaemon:
         logger.info("Database: {}", settings.db_path)
         logger.info("Enabled exchanges: {}", sorted(settings.enabled_exchanges))
         self._stop_event.clear()
-        tasks = [
-            asyncio.create_task(self.writer.start(self._stop_event), name="batch_writer"),
+        writer_task = asyncio.create_task(self.writer.start(self._stop_event), name="batch_writer")
+        background_tasks = [
             asyncio.create_task(self._instrument_refresh_loop(), name="instrument_refresh"),
             asyncio.create_task(self._announcement_poll_loop(), name="announcement_poll"),
             asyncio.create_task(self._watchlist_sync_loop(), name="watchlist_sync"),
             asyncio.create_task(self._recording_mode_sync_loop(), name="recording_mode_sync"),
         ]
         try:
-            await asyncio.gather(*tasks)
+            await asyncio.gather(writer_task, *background_tasks)
         finally:
-            self._stop_event.set()
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await self._graceful_shutdown(writer_task, background_tasks)
+
+    async def _graceful_shutdown(
+        self,
+        writer_task: asyncio.Task[None],
+        background_tasks: list[asyncio.Task[None]],
+    ) -> None:
+        logger.info("Activity Layer graceful shutdown started")
+        await self.recorder.shutdown()
+        await self.writer.shutdown()
+        self._stop_event.set()
+        for task in background_tasks:
+            task.cancel()
+        await asyncio.gather(writer_task, *background_tasks, return_exceptions=True)
+        logger.info("Activity Layer graceful shutdown complete")
 
     async def _interruptible_sleep(self, seconds: float) -> None:
         if self._stop_event.is_set():

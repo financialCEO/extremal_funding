@@ -69,6 +69,20 @@ class ActivityRecorder:
             self._synced_mode[row.watchlist_id] = row.recording_mode
             self._tasks[row.watchlist_id] = asyncio.create_task(self._record_symbol(row))
 
+    async def shutdown(self) -> None:
+        for watchlist_id, event in list(self._stop_events.items()):
+            event.set()
+        tasks = list(self._tasks.values())
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for watchlist_id in list(self._tasks.keys()):
+            await self.market.release_ws(watchlist_id)
+        self._tasks.clear()
+        self._stop_events.clear()
+        self._targets.clear()
+        self._synced_mode.clear()
+        logger.info("Activity recorder shutdown complete")
+
     def sync_recording_modes(self) -> None:
         for watchlist_id, target in list(self._targets.items()):
             if watchlist_id not in self._tasks:
