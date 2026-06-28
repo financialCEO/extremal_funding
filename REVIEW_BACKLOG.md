@@ -202,17 +202,18 @@
 
 ### AL-011 — OKX announcements не проходит redirect и locale URL
 
-- **Статус:** `open`
+- **Статус:** `done`
 - **Приоритет:** `P1`
 - **Контекст:** `activity_layer/exchange_announcements/okx_announcements.py`, `fetch_latest()` и `_parse_help_html()`.
 - **Проблема:** страницы отвечают HTTP 302 на `/en-eu/help/...`, но клиент не использует `follow_redirects=True`. После ручного redirect HTML непустой, однако regex принимает только `href="/help/..."` и также возвращает 0.
-- **Что исправить:**
-  1. Включить `follow_redirects=True`.
-  2. Нормализовать `/help/...`, `/{locale}/help/...` и абсолютные OKX URL через `urljoin`/`urlparse`.
-  3. Парсить ссылки структурно либо расширить regex без привязки к одному locale.
-  4. Реализовать второй этап из `SOURCES.md`: открыть article URL и получить body для classification и извлечения symbol/start/end.
-  5. Если HTML непустой, но найдено 0 статей, писать warning об изменении структуры.
-  6. Добавить fixture-тесты redirect, обычного/locale URL и изменённой HTML-обёртки.
+- **Реализовано (2026-06), шаги 1–4:**
+  - `follow_redirects=True` на `httpx.AsyncClient`;
+  - regex + `normalize_okx_help_url()` для `/help/...`, `/{locale}/help/...` и абсолютных OKX URL; section/category ссылки отфильтрованы;
+  - убран слишком узкий фильтр `announcement in href | listing in title`;
+  - warning при непустом HTML и 0 распарсенных статей;
+  - fixture-тесты: `tests/activity_layer/test_okx_announcements.py`.
+- **Отложено:** шаг 5 — fetch article body (отдельно от AL-013).
+- **Заметка live:** `help/category/listings` → 404 (логируется, остальные 3 страницы работают).
 - **Критерий готовности:** live/fixture-проверка возвращает непустой список уникальных OKX `RawActivity` с рабочими article URL.
 
 ---
