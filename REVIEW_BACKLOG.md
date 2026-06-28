@@ -323,17 +323,16 @@
 - **Контекст:** `tests/activity_layer/`, `python -m pytest tests/activity_layer/`.
 - **Проблема:** изначально `python -m unittest discover -v` давал `Ran 0 tests`; бизнес-контракты Activity Layer не были защищены offline-тестами.
 - **Реализовано (2026-06):**
-  - `tests/activity_layer/` — **72** детерминированных теста без live network;
+  - `tests/activity_layer/` — **85** детерминированных тестов без live network;
   - команда: `python -m pytest tests/activity_layer/ -q`;
   - покрытие через AL-009—AL-019: classifier, instrument resolver/pagination, MEXC/OKX announcement fixtures, batch writer shutdown/retry/fatal, WS freshness, MEXC shard lifecycle, WS transport sync, exchange health, daemon isolated refresh, recorder tick resilience.
+  - `test_orderbook_parsers.py` — Bybit/OKX snapshot+delta и MEXC full-depth snapshot, защита от out-of-order timestamp, invalid messages и восстановление после gap invalidation;
+  - `test_db_roundtrip.py` — полный SQLite lifecycle: activity → symbol → watchlist → recording log → четыре типа market samples → completion;
+  - `test_recorder_mode_transitions.py` — mock-time lifecycle `normal → ws_warmup → funding_window → normal` с проверкой intervals и WS release;
+  - `test_live_smoke.py` — **6** opt-in REST/WS smoke-тестов Bybit/OKX/MEXC; default suite их пропускает, запуск через `--run-live -m live`;
+  - `requirements-dev.txt`, секция тестов в README и GitHub Actions workflow: compile/import smoke + offline pytest + `git diff --check`.
 - **Критерий готовности:** одна команда запускает ненулевой набор детерминированных тестов без сети; AL-009—AL-017 имеют regression coverage — **выполнен**.
-- **Осталось ревьюеру (не блокирует закрытие AL-018):**
-  1. **Orderbook snapshot/delta parsers** — unit-тесты Bybit/OKX/MEXC WS message → `LiveOrderbookState` (snapshot + delta merge, out-of-order, gap).
-  2. **DB round-trip integration** — activity event → symbol → watchlist → `recording_log` → market samples в SQLite (in-memory/temp file), без mock всей цепочки.
-  3. **Recorder mode transitions end-to-end** — mock time: `normal → ws_warmup → funding_window → normal` с проверкой interval/transport/release_ws (сейчас только `test_ws_transport_sync.py` на transport sync).
-  4. **Live-smoke opt-in** — `@pytest.mark.live` или отдельная команда для Bybit/OKX/MEXC REST/WS smoke (не в default suite).
-  5. **README** — зафиксировать команду pytest в секции Activity Layer.
-  6. **Dev deps / CI** — добавить `pytest` в dev-зависимости (согласовать); workflow: import smoke + `pytest tests/activity_layer/` + `git diff --check`.
+- **Дополнительный хвост ревьюера:** выполнен 2026-06-28; offline `85 passed, 6 skipped`, opt-in live `6 passed`.
 
 ---
 

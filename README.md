@@ -768,6 +768,41 @@ cd 'd:\. PROJECTS\extremal_funding'
 python -m activity_layer.main
 ```
 
+### Тесты Activity Layer
+
+Dev-зависимости устанавливаются отдельно от runtime:
+
+```powershell
+python -m pip install -r requirements-dev.txt
+```
+
+Детерминированный offline-suite не обращается к биржам и запускается одной командой:
+
+```powershell
+python -m pytest tests/activity_layer -q
+```
+
+Live-smoke для публичных REST/WS Bybit, OKX и MEXC помечен marker `live`, по умолчанию
+пропускается и запускается только явно:
+
+```powershell
+python -m pytest tests/activity_layer/test_live_smoke.py -q --run-live -m live
+```
+
+Live-smoke требует доступ в интернет и может падать из-за региональных ограничений,
+maintenance или временной недоступности конкретной биржи; в CI запускается только offline-suite.
+
+**Чеклист перед продом:**
+
+```text
+1. python -m pip install -r requirements-dev.txt   — один раз на машине
+2. python -m pytest tests/activity_layer -q          — обязательно (85 passed, 6 skipped live)
+3. python -m activity_layer.main                     — daemon с ACTIVITY_* и Telegram
+4. live-smoke (--run-live -m live)                   — опционально, перед первым деплоем WS
+```
+
+CI (`.github/workflows/activity-layer-tests.yml`): compileall + import smoke + offline pytest на push/PR.
+
 Полезные env:
 
 ```text
@@ -777,7 +812,16 @@ ACTIVITY_HTTP_TIMEOUT_S=30
 ACTIVITY_ANNOUNCEMENT_POLL_INTERVAL_S=3600
 ACTIVITY_INSTRUMENT_REFRESH_INTERVAL_S=300
 ACTIVITY_DAEMON_LOOP_INTERVAL_S=5
+ACTIVITY_RECORDING_MODE_SYNC_INTERVAL_S=10
 ACTIVITY_WS_WARMUP_BEFORE_S=20
+ACTIVITY_WS_BOOK_STALE_THRESHOLD_S=3
+ACTIVITY_EXCHANGE_MAX_CONSECUTIVE_FAILURES=3
+ACTIVITY_EXCHANGE_BACKOFF_INITIAL_S=30
+ACTIVITY_EXCHANGE_BACKOFF_MAX_S=600
+ACTIVITY_DAEMON_LOOP_ERROR_BACKOFF_INITIAL_S=5
+ACTIVITY_DAEMON_LOOP_ERROR_BACKOFF_MAX_S=60
+ACTIVITY_RECORDER_MAX_CONSECUTIVE_ERRORS=10
+ACTIVITY_WRITER_MAX_CONSECUTIVE_FLUSH_FAILURES=10
 ACTIVITY_WS_RECONNECT_INITIAL_S=3
 ACTIVITY_WS_RECONNECT_MAX_S=30
 BYBIT_WS_PUBLIC_LINEAR_URL=wss://stream.bybit.com/v5/public/linear
@@ -792,7 +836,19 @@ ACTIVITY_TELEGRAM_CHAT_ID=
 
 Если Telegram env не заданы, уведомления только пишутся в лог.
 
-Daemon поднимает четыре параллельных asyncio-task: `batch_writer`, обновление инструментов (300 с), опрос анонсов (3600 с, первый сразу при старте), sync watchlist → recorder (5 с).
+Daemon поднимает **6** asyncio-task в `gather`:
+
+```text
+batch_writer              — drain queue → SQLite (отдельный task, fatal при persistent DB failure)
+instrument_refresh          — per-exchange refresh, 300 с
+announcement_poll         — Bybit/OKX/MEXC, 3600 с (первый сразу при старте)
+watchlist_sync            — старт/стоп recorder task'ов, 5 с
+recording_mode_sync       — normal ↔ ws_warmup ↔ funding_window, 10 с
+```
+
+Recorder task'ы на символ **не** входят в этот `gather`: `watchlist_sync` создаёт их по мере появления записей в `activity_watchlist`.
+
+Фоновые loop'ы обёрнуты в `run_guarded_loop`: при неожиданной ошибке — backoff и retry, daemon не падает мгновенно.
 
 ### Graceful shutdown (Ctrl+C)
 
@@ -817,6 +873,26 @@ Daemon поднимает четыре параллельных asyncio-task: `b
 **Практически:** если остановить daemon сразу после старта записи листинга, shutdown может занять до ~30 минут (остаток окна `listing_launch`), а не секунды. Для campaign — до наступления `end_time`. Hard kill (закрытие терминала / выключение ПК) — данные в RAM могут не попасть в БД; это осознанное ограничение (см. AL-012).
 
 После завершения recorder'а `batch_writer` дописывает queue и buffers одной транзакцией (`insert_market_batch`) с retry.
+
+**Batch writer fatal (AL-019).** Если flush в SQLite падает подряд `ACTIVITY_WRITER_MAX_CONSECUTIVE_FLUSH_FAILURES` раз (default 10), writer бросает `BatchWriterFatalError` → Telegram `batch_writer_fatal` → graceful shutdown всего daemon. Это защита от silent overflow queue при недоступной БД.
+
+### Устойчивость (resilience)
+
+**Exchange down (AL-017).** `ExchangeHealthTracker` считает consecutive failures per exchange (instrument refresh, announcement poll, recorder ticks). После лимита (`ACTIVITY_EXCHANGE_MAX_CONSECUTIVE_FAILURES`, default 3) биржа помечается *down* с exponential backoff до `ACTIVITY_EXCHANGE_BACKOFF_MAX_S`. Пока down:
+
+```text
+instrument refresh и announcement poll для биржи пропускаются
+recorder tick'и для символов этой биржи пропускаются
+WS для биржи release'ится (не держим мёртвые подписки)
+```
+
+При восстановлении — Telegram `exchange_recovered`. Ошибка одной биржи не валит остальные.
+
+**Recorder tick errors.** Ошибка одного tick'а (REST timeout, parse и т.д.) → gap `tick_error` в `recording_log`, счётчик consecutive errors. Пустой стакан — **не** ошибка (пишутся NULL features). После `ACTIVITY_RECORDER_MAX_CONSECUTIVE_ERRORS` подряд — `_fail_recording` для символа.
+
+**WS transport sync (AL-016).** `_sync_ws_transport()` с per-watchlist lock: при переходе в fast mode (`listing_launch`, `funding_window`, `ws_warmup`) — `ensure_ws` один раз; при возврате в `normal` — `release_ws` один раз. Переход `ws_warmup ↔ funding_window` не дёргает connect/disconnect.
+
+**Freshness (AL-014).** WS orderbook и spot quotes старше `ACTIVITY_WS_BOOK_STALE_THRESHOLD_S` (default 3 s) не используются — tick пропускается или fallback на REST (spot). Парсеры в `exchanges/*/orderbook.py` игнорируют delta/snapshot с `ts < state.ts_exchange` (out-of-order после reconnect).
 
 ### Источники activity
 
@@ -918,14 +994,22 @@ exchanges/                         — WS clients + message parsers
 
 Funding snapshots **всегда** через REST (`/market/tickers`, `/public/funding-rate` и т.д.) — отдельно от WS pool.
 
-### Telegram в MVP
+### Telegram
 
-Отправляются только 3 типа уведомлений:
+Основные типы (MVP):
 
 ```text
 unclassified_activity
 recording_started
 extreme_funding_detected
+```
+
+Дополнительно (resilience):
+
+```text
+exchange_down          — биржа помечена down после N ошибок подряд
+exchange_recovered     — биржа снова отвечает
+batch_writer_fatal     — SQLite flush failed N раз → daemon останавливается
 ```
 
 ### Отличие от funding-режима

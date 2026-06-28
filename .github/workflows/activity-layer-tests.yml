@@ -1,0 +1,41 @@
+name: Activity Layer tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Compile Activity Layer
+        run: python -m compileall -q activity_layer exchanges
+
+      - name: Import smoke
+        run: python -c "import activity_layer.main; import activity_layer.recorder; import activity_layer.market"
+
+      - name: Run offline tests
+        run: python -m pytest tests/activity_layer -q
+
+      - name: Check whitespace errors in the commit
+        run: git diff --check HEAD^ HEAD

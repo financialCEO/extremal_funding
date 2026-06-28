@@ -50,7 +50,10 @@ def apply_okx_orderbook_message(state: LiveOrderbookState, message: dict[str, An
     for data in data_items:
         if not isinstance(data, dict):
             continue
-        state.ts_exchange = parse_int(data.get("ts")) or state.ts_exchange
+        message_ts = parse_int(data.get("ts"))
+        if message_ts is not None and state.ts_exchange is not None and message_ts < state.ts_exchange:
+            continue
+        state.ts_exchange = message_ts or state.ts_exchange
         if action == "snapshot" or not state.is_ready:
             state.bids = _levels_to_dict(data.get("bids", []))
             state.asks = _levels_to_dict(data.get("asks", []))

@@ -31,7 +31,10 @@ def apply_bybit_orderbook_message(state: LiveOrderbookState, message: dict[str, 
     symbol = str(data.get("s") or topic_symbol(topic) or "")
     if symbol and state.symbol != symbol:
         return False
-    state.ts_exchange = parse_int(message.get("ts")) or state.ts_exchange
+    message_ts = parse_int(message.get("ts"))
+    if message_ts is not None and state.ts_exchange is not None and message_ts < state.ts_exchange:
+        return False
+    state.ts_exchange = message_ts or state.ts_exchange
     msg_type = str(message.get("type") or "")
     if msg_type == "snapshot" or data.get("u") == 1:
         state.bids = _levels_to_dict(data.get("b", []))

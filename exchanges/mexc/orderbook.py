@@ -47,9 +47,12 @@ def apply_mexc_futures_depth_message(state: LiveOrderbookState, message: dict[st
     data = message.get("data")
     if not isinstance(data, dict):
         return False
+    message_ts = parse_int(data.get("cts")) or parse_int(message.get("ts"))
+    if message_ts is not None and state.ts_exchange is not None and message_ts < state.ts_exchange:
+        return False
     state.bids = _mexc_futures_levels(data.get("bids", []))
     state.asks = _mexc_futures_levels(data.get("asks", []))
-    state.ts_exchange = parse_int(data.get("cts")) or parse_int(message.get("ts")) or state.ts_exchange
+    state.ts_exchange = message_ts or state.ts_exchange
     state.is_ready = bool(state.bids or state.asks)
     if state.is_ready:
         state.mark_updated(now_ms())
