@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 
 from activity_layer.config import ActivitySettings
 from activity_layer.db import ActivityDatabase
@@ -21,6 +22,22 @@ _FLUSH_RETRY_INITIAL_S = 0.5
 _FLUSH_RETRY_MAX_S = 8.0
 
 
+@dataclass(slots=True)
+class BatchWriterFatalError(Exception):
+    """Raised when market data can no longer be persisted and the daemon must stop."""
+
+    consecutive_flush_failures: int
+    queue_size: int
+    buffered_rows: int
+    cause: Exception | None = None
+
+    def __str__(self) -> str:
+        return (
+            f"batch writer fatal after {self.consecutive_flush_failures} consecutive flush failures; "
+            f"queue={self.queue_size} buffered={self.buffered_rows}"
+        )
+
+
 class ActivityBatchWriter:
     def __init__(self, settings: ActivitySettings, db: ActivityDatabase) -> None:
         self.settings = settings
@@ -34,6 +51,7 @@ class ActivityBatchWriter:
         self._shutdown_lock = asyncio.Lock()
         self._shutdown_done = False
         self._consumer_task: asyncio.Task[None] | None = None
+        self._consecutive_flush_failures = 0
 
     async def start(self, stop_event: asyncio.Event) -> None:
         self._consumer_task = asyncio.create_task(self._consumer())
@@ -94,12 +112,26 @@ class ActivityBatchWriter:
                     funding_rows,
                     basis_rows,
                 )
-            except Exception:
+            except Exception as exc:
+                self._consecutive_flush_failures += 1
                 logger.exception(
-                    "Activity batch flush failed after %s retries; rows kept in buffers",
+                    "Activity batch flush failed after %s retries (consecutive=%s/%s)",
                     _FLUSH_MAX_RETRIES,
+                    self._consecutive_flush_failures,
+                    self.settings.writer_max_consecutive_flush_failures,
                 )
+                if (
+                    self._consecutive_flush_failures
+                    >= self.settings.writer_max_consecutive_flush_failures
+                ):
+                    raise BatchWriterFatalError(
+                        consecutive_flush_failures=self._consecutive_flush_failures,
+                        queue_size=self._queue.qsize(),
+                        buffered_rows=self._buffered_row_count(),
+                        cause=exc,
+                    ) from exc
                 return
+            self._consecutive_flush_failures = 0
             self._orderbook_buffer = self._orderbook_buffer[len(orderbook_rows) :]
             self._orderbook_raw_buffer = self._orderbook_raw_buffer[len(orderbook_raw_rows) :]
             self._funding_buffer = self._funding_buffer[len(funding_rows) :]
@@ -134,6 +166,14 @@ class ActivityBatchWriter:
             or self._orderbook_raw_buffer
             or self._funding_buffer
             or self._basis_buffer
+        )
+
+    def _buffered_row_count(self) -> int:
+        return (
+            len(self._orderbook_buffer)
+            + len(self._orderbook_raw_buffer)
+            + len(self._funding_buffer)
+            + len(self._basis_buffer)
         )
 
     async def _write_batch_with_retry(

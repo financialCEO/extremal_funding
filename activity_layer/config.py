@@ -128,5 +128,19 @@ class ActivitySettings:
     mexc_ws_max_subs_per_connection: int = _int_env("ACTIVITY_MEXC_WS_MAX_SUBS_PER_CONNECTION", 30)
     mexc_ws_ping_interval_s: float = _float_env("ACTIVITY_MEXC_WS_PING_INTERVAL_S", 15.0)
 
+    exchange_max_consecutive_failures: int = _int_env("ACTIVITY_EXCHANGE_MAX_CONSECUTIVE_FAILURES", 3)
+    exchange_backoff_initial_s: float = _float_env("ACTIVITY_EXCHANGE_BACKOFF_INITIAL_S", 30.0)
+    exchange_backoff_max_s: float = _float_env("ACTIVITY_EXCHANGE_BACKOFF_MAX_S", 600.0)
+    daemon_loop_error_backoff_initial_s: float = _float_env(
+        "ACTIVITY_DAEMON_LOOP_ERROR_BACKOFF_INITIAL_S", 5.0
+    )
+    daemon_loop_error_backoff_max_s: float = _float_env(
+        "ACTIVITY_DAEMON_LOOP_ERROR_BACKOFF_MAX_S", 60.0
+    )
+    recorder_max_consecutive_errors: int = _int_env("ACTIVITY_RECORDER_MAX_CONSECUTIVE_ERRORS", 10)
+    writer_max_consecutive_flush_failures: int = _int_env(
+        "ACTIVITY_WRITER_MAX_CONSECUTIVE_FLUSH_FAILURES", 10
+    )
+
 
 settings = ActivitySettings()

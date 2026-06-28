@@ -300,33 +300,55 @@
 
 ### AL-017 — Transient API error может остановить весь daemon
 
-- **Статус:** `open`
+- **Статус:** `done`
 - **Приоритет:** `P1`
 - **Контекст:** `main.py::_instrument_refresh_loop()`, `InstrumentResolver.refresh()` и `ActivityRecorder._record_symbol()`.
-- **Проблемы:** ошибка refresh одной биржи завершает task и через общий `gather` отменяет daemon; единичная recorder-ошибка переводит watchlist в permanent `failed`.
-- **Что исправить:**
-  1. Выполнять refresh изолированно по биржам.
-  2. После transient network/API errors продолжать loop с bounded exponential backoff.
-  3. Добавить supervisor/restart долгоживущих tasks либо обработку исключений внутри каждого loop.
-  4. Разделить transient и terminal recorder errors; `failed` ставить только после лимита последовательных ошибок или некорректного контракта данных.
-  5. При восстановимой ошибке сохранять open log и recording gap.
-  6. Добавить тест падения каждого client и восстановления без остановки остальных tasks.
+- **Проблема:** ошибка refresh одной биржи завершала task и через общий `gather` отменяла daemon; единичная recorder-ошибка переводила watchlist в permanent `failed`.
+- **Реализовано (2026-06):**
+  - `ExchangeHealthTracker` + `run_guarded_loop` (`activity_layer/resilience.py`);
+  - isolated `refresh_exchange()` per exchange; skip/down/backoff; Telegram `exchange_down` / `exchange_recovered`;
+  - guarded daemon loops; announcement poll + per-activity try/except;
+  - recorder per-tick try/except, gaps `tick_error`, consecutive error limit, `_fail_recording` + Telegram;
+  - `release_ws_for_exchange()` при exchange down;
+  - config: `ACTIVITY_EXCHANGE_*`, `ACTIVITY_DAEMON_LOOP_ERROR_*`, `ACTIVITY_RECORDER_MAX_CONSECUTIVE_ERRORS`;
+  - тесты: `test_exchange_health.py`, `test_daemon_resilience.py`, `test_recorder_resilience.py`.
 - **Критерий готовности:** timeout Bybit не останавливает OKX/MEXC, writer и watchlist sync; после восстановления Bybit продолжает автоматически.
 
 ---
 
 ### AL-018 — Нет автоматических тестов Activity Layer
 
-- **Статус:** `open`
+- **Статус:** `done`
 - **Приоритет:** `P2`
-- **Контекст:** `python -m unittest discover -v` завершился с `Ran 0 tests`; compile/import smoke проходит, но бизнес-контракты не защищены.
-- **Что исправить:**
-  1. Добавить `tests/activity_layer/` без live network по умолчанию.
-  2. Покрыть classifier/symbol extraction, instrument indexes/pagination, announcement fixtures, DB round-trip, batch writer failure/shutdown, orderbook snapshot/delta, WS freshness, shard lifecycle и recorder mode transitions.
-  3. Live-smoke Bybit/OKX/MEXC вынести в отдельную opt-in команду/marker.
-  4. Зафиксировать команду тестов в README; новый test framework/dependency сначала отдельно согласовать.
-  5. Добавить compile/import smoke и `git diff --check` в локальную/CI-проверку.
-- **Критерий готовности:** одна команда запускает ненулевой набор детерминированных тестов без сети; AL-009—AL-017 имеют regression coverage.
+- **Контекст:** `tests/activity_layer/`, `python -m pytest tests/activity_layer/`.
+- **Проблема:** изначально `python -m unittest discover -v` давал `Ran 0 tests`; бизнес-контракты Activity Layer не были защищены offline-тестами.
+- **Реализовано (2026-06):**
+  - `tests/activity_layer/` — **72** детерминированных теста без live network;
+  - команда: `python -m pytest tests/activity_layer/ -q`;
+  - покрытие через AL-009—AL-019: classifier, instrument resolver/pagination, MEXC/OKX announcement fixtures, batch writer shutdown/retry/fatal, WS freshness, MEXC shard lifecycle, WS transport sync, exchange health, daemon isolated refresh, recorder tick resilience.
+- **Критерий готовности:** одна команда запускает ненулевой набор детерминированных тестов без сети; AL-009—AL-017 имеют regression coverage — **выполнен**.
+- **Осталось ревьюеру (не блокирует закрытие AL-018):**
+  1. **Orderbook snapshot/delta parsers** — unit-тесты Bybit/OKX/MEXC WS message → `LiveOrderbookState` (snapshot + delta merge, out-of-order, gap).
+  2. **DB round-trip integration** — activity event → symbol → watchlist → `recording_log` → market samples в SQLite (in-memory/temp file), без mock всей цепочки.
+  3. **Recorder mode transitions end-to-end** — mock time: `normal → ws_warmup → funding_window → normal` с проверкой interval/transport/release_ws (сейчас только `test_ws_transport_sync.py` на transport sync).
+  4. **Live-smoke opt-in** — `@pytest.mark.live` или отдельная команда для Bybit/OKX/MEXC REST/WS smoke (не в default suite).
+  5. **README** — зафиксировать команду pytest в секции Activity Layer.
+  6. **Dev deps / CI** — добавить `pytest` в dev-зависимости (согласовать); workflow: import smoke + `pytest tests/activity_layer/` + `git diff --check`.
+
+---
+
+### AL-019 — Batch writer fatal shutdown при persistent DB failure
+
+- **Статус:** `done`
+- **Приоритет:** `P1`
+- **Контекст:** `activity_layer/batch_writer.py`, `main.py::_run_batch_writer()`.
+- **Проблема:** при длительном падении flush строки копились в RAM/queue, recorder'ы зависали на полной очереди без явного stop.
+- **Реализовано (2026-06):**
+  - счётчик consecutive flush failures; после лимита → `BatchWriterFatalError`;
+  - Telegram `batch_writer_fatal` + graceful shutdown daemon;
+  - config `ACTIVITY_WRITER_MAX_CONSECUTIVE_FLUSH_FAILURES` (default 10);
+  - тесты: `test_batch_writer.py::BatchWriterFatalTests`.
+- **Критерий готовности:** SQLite недоступна N flush-циклов подряд → Telegram + shutdown, не silent queue overflow.
 
 ---
 

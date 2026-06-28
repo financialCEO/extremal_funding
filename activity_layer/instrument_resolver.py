@@ -36,12 +36,18 @@ class InstrumentResolver:
     async def refresh(self, exchanges: set[str]) -> None:
         timeout = self.settings.http_timeout_s
         async with httpx.AsyncClient(timeout=timeout) as client:
-            if "bybit" in exchanges:
-                await self._refresh_bybit(client)
-            if "okx" in exchanges:
-                await self._refresh_okx(client)
-            if "mexc" in exchanges:
-                await self._refresh_mexc(client)
+            for exchange in sorted(exchanges):
+                await self.refresh_exchange(exchange, client)
+
+    async def refresh_exchange(self, exchange: str, client: httpx.AsyncClient) -> None:
+        if exchange == "bybit":
+            await self._refresh_bybit(client)
+        elif exchange == "okx":
+            await self._refresh_okx(client)
+        elif exchange == "mexc":
+            await self._refresh_mexc(client)
+        else:
+            logger.warning("Instrument refresh skipped unknown exchange: %s", exchange)
 
     async def resolve(self, exchange: str, base_symbol: str) -> ResolvedInstrument:
         base = base_symbol.upper().replace("USDT", "").replace("-SWAP", "").replace("_USDT", "")

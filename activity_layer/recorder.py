@@ -11,6 +11,7 @@ from activity_layer.config import ActivitySettings
 from activity_layer.db import ActivityDatabase
 from activity_layer.market import MarketDataLayer, gather_basis
 from activity_layer.models import BasisSnapshotRow, FundingSnapshotRow, MarketSample, OrderbookFeatureRow
+from activity_layer.resilience import ExchangeHealthTracker, is_terminal_recorder_error
 from activity_layer.telegram_notifier import TelegramNotifier
 from app.utils import now_ms, parse_float
 
@@ -38,11 +39,14 @@ class ActivityRecorder:
         db: ActivityDatabase,
         writer: ActivityBatchWriter,
         notifier: TelegramNotifier,
+        *,
+        exchange_health: ExchangeHealthTracker | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.writer = writer
         self.notifier = notifier
+        self.exchange_health = exchange_health
         self.market = MarketDataLayer(settings, db)
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._next_funding_time: dict[int, int | None] = {}
@@ -54,6 +58,14 @@ class ActivityRecorder:
         self._synced_mode: dict[int, str] = {}
         self._active_transport: dict[int, Literal["rest", "ws", "ws_warmup"]] = {}
         self._transport_locks: dict[int, asyncio.Lock] = {}
+        self._consecutive_errors: dict[int, int] = {}
+
+    async def release_ws_for_exchange(self, exchange: str) -> None:
+        for watchlist_id, target in list(self._targets.items()):
+            if target.exchange != exchange:
+                continue
+            await self.market.release_ws(watchlist_id)
+            self._active_transport[watchlist_id] = "rest"
 
     async def sync_watchlist(self, rows: list[WatchlistTarget]) -> None:
         active_ids = {row.watchlist_id for row in rows}
@@ -66,6 +78,7 @@ class ActivityRecorder:
                 self._synced_mode.pop(watchlist_id, None)
                 self._active_transport.pop(watchlist_id, None)
                 self._transport_locks.pop(watchlist_id, None)
+                self._consecutive_errors.pop(watchlist_id, None)
         for row in rows:
             if row.watchlist_id in self._tasks:
                 continue
@@ -87,6 +100,7 @@ class ActivityRecorder:
         self._synced_mode.clear()
         self._active_transport.clear()
         self._transport_locks.clear()
+        self._consecutive_errors.clear()
         logger.info("Activity recorder shutdown complete")
 
     def sync_recording_modes(self) -> None:
@@ -160,12 +174,16 @@ class ActivityRecorder:
             raise
         except Exception:
             logger.exception(
-                "Activity recorder failed for %s/%s",
+                "Unexpected activity recorder failure for %s/%s",
                 target.exchange,
                 target.base_symbol,
             )
-            self.db.update_watchlist_status(target.watchlist_id, recording_status="failed")
-            self.db.complete_recording_log(log_id, recording_status="failed")
+            if not self._finalized.get(target.watchlist_id):
+                await self._fail_recording(
+                    target,
+                    log_id,
+                    reason="unexpected_recorder_error",
+                )
         finally:
             await self.market.release_ws(target.watchlist_id)
             self._tasks.pop(target.watchlist_id, None)
@@ -178,6 +196,99 @@ class ActivityRecorder:
             self._synced_mode.pop(target.watchlist_id, None)
             self._active_transport.pop(target.watchlist_id, None)
             self._transport_locks.pop(target.watchlist_id, None)
+            self._consecutive_errors.pop(target.watchlist_id, None)
+
+    def _exchange_available(self, exchange: str) -> bool:
+        if self.exchange_health is None:
+            return True
+        return self.exchange_health.is_available(exchange)
+
+    def _record_tick_success(self, watchlist_id: int) -> None:
+        self._consecutive_errors[watchlist_id] = 0
+
+    async def _handle_tick_error(
+        self,
+        target: WatchlistTarget,
+        log_id: int,
+        exc: BaseException,
+        *,
+        loop_name: str,
+    ) -> bool:
+        """Handle a tick error. Return True when recording should stop."""
+        if self._finalized.get(target.watchlist_id):
+            return True
+        watchlist_id = target.watchlist_id
+        ts = now_ms()
+        self.db.append_recording_gap(
+            log_id,
+            {
+                "from_ts": ts,
+                "to_ts": ts,
+                "reason": "tick_error",
+                "loop": loop_name,
+                "error": type(exc).__name__,
+                "exchange": target.exchange,
+            },
+        )
+        if is_terminal_recorder_error(exc):
+            logger.error(
+                "Terminal recorder error watchlist_id=%s %s/%s loop=%s: %s",
+                watchlist_id,
+                target.exchange,
+                target.base_symbol,
+                loop_name,
+                exc,
+            )
+            await self._fail_recording(target, log_id, reason=f"terminal_error:{type(exc).__name__}")
+            return True
+
+        count = self._consecutive_errors.get(watchlist_id, 0) + 1
+        self._consecutive_errors[watchlist_id] = count
+        logger.warning(
+            "Transient recorder error watchlist_id=%s %s/%s loop=%s count=%s: %s",
+            watchlist_id,
+            target.exchange,
+            target.base_symbol,
+            loop_name,
+            count,
+            exc,
+        )
+        if count >= self.settings.recorder_max_consecutive_errors:
+            await self._fail_recording(
+                target,
+                log_id,
+                reason=f"consecutive_errors:{count}",
+            )
+            return True
+        return False
+
+    async def _fail_recording(self, target: WatchlistTarget, log_id: int, reason: str) -> None:
+        lock = self._finalize_locks.setdefault(target.watchlist_id, asyncio.Lock())
+        async with lock:
+            if self._finalized.get(target.watchlist_id):
+                return
+            self._finalized[target.watchlist_id] = True
+            self._stop_events[target.watchlist_id].set()
+            self.db.complete_recording_log(log_id, recording_status="failed")
+            self.db.update_watchlist_status(target.watchlist_id, recording_status="failed")
+            await self.notifier.notify(
+                notification_type="recording_failed",
+                message=(
+                    f"Activity recording failed\n"
+                    f"exchange={target.exchange}\n"
+                    f"base={target.base_symbol}\n"
+                    f"reason={reason}"
+                ),
+                activity_id=target.activity_id,
+                activity_symbol_id=target.activity_symbol_id,
+                exchange=target.exchange,
+            )
+            logger.error(
+                "Recording failed for %s/%s: %s",
+                target.exchange,
+                target.base_symbol,
+                reason,
+            )
 
     async def _sync_ws_transport(
         self,
@@ -198,55 +309,84 @@ class ActivityRecorder:
             self._active_transport[target.watchlist_id] = new_transport
             return new_transport
 
+    async def _wait_if_exchange_down(self, target: WatchlistTarget, log_id: int) -> bool:
+        """Return True when tick should be skipped because the exchange is down."""
+        if self._exchange_available(target.exchange):
+            return False
+        if await self._check_and_finalize(target, log_id):
+            return True
+        await self._interruptible_sleep(target.watchlist_id, self.settings.daemon_loop_interval_s)
+        return True
+
+    async def _handle_loop_tick_error(
+        self,
+        target: WatchlistTarget,
+        log_id: int,
+        exc: BaseException,
+        *,
+        loop_name: str,
+    ) -> bool:
+        """Return True when the loop should stop after a tick error."""
+        if isinstance(exc, asyncio.CancelledError):
+            raise exc
+        return await self._handle_tick_error(target, log_id, exc, loop_name=loop_name)
+
     async def _orderbook_loop(self, target: WatchlistTarget, log_id: int) -> None:
         while not self._finalized.get(target.watchlist_id):
             if await self._check_and_finalize(target, log_id):
                 return
+            if await self._wait_if_exchange_down(target, log_id):
+                continue
             mode = self._resolve_mode(target)
             interval = self._orderbook_interval(mode)
-            transport = await self._sync_ws_transport(target, log_id)
-            read_transport: Literal["rest", "ws", "ws_warmup"] = (
-                "rest" if transport == "ws_warmup" else transport
-            )
-            ts = now_ms()
-            t0 = time.perf_counter()
-            tick = await self.market.build_orderbook_tick(
-                activity_symbol_id=target.activity_symbol_id,
-                ts=ts,
-                exchange=target.exchange,
-                perp_symbol=target.perp_symbol,
-                transport=read_transport,
-            )
-            compute_ms = (time.perf_counter() - t0) * 1000
-            if compute_ms > interval * 1000 * self.settings.ws_compute_warn_ratio:
-                logger.warning(
-                    "Orderbook tick slow watchlist_id=%s %s/%s compute_ms=%.1f interval=%.1fs",
-                    target.watchlist_id,
-                    target.exchange,
-                    target.base_symbol,
-                    compute_ms,
-                    interval,
+            try:
+                transport = await self._sync_ws_transport(target, log_id)
+                read_transport: Literal["rest", "ws", "ws_warmup"] = (
+                    "rest" if transport == "ws_warmup" else transport
                 )
-            features = tick.features
-            raw_row = tick.raw_row
-            feature_row = OrderbookFeatureRow(
-                activity_symbol_id=target.activity_symbol_id,
-                ts=ts,
-                exchange=target.exchange,
-                best_bid=parse_float(features.get("best_bid")),
-                best_ask=parse_float(features.get("best_ask")),
-                mid=parse_float(features.get("mid")),
-                spread_bps=parse_float(features.get("spread_bps")),
-                depth_bid_25bps=parse_float(features.get("depth_bid_25bps")),
-                depth_ask_25bps=parse_float(features.get("depth_ask_25bps")),
-                impact_buy_500=parse_float(features.get("impact_buy_500")),
-                impact_sell_500=parse_float(features.get("impact_sell_500")),
-                impact_buy_1000=parse_float(features.get("impact_buy_1000")),
-                impact_sell_1000=parse_float(features.get("impact_sell_1000")),
-            )
-            await self.writer.enqueue(MarketSample(kind="orderbook_raw", row=raw_row))
-            await self.writer.enqueue(MarketSample(kind="orderbook", row=feature_row))
-            self.db.touch_recording_log(log_id)
+                ts = now_ms()
+                t0 = time.perf_counter()
+                tick = await self.market.build_orderbook_tick(
+                    activity_symbol_id=target.activity_symbol_id,
+                    ts=ts,
+                    exchange=target.exchange,
+                    perp_symbol=target.perp_symbol,
+                    transport=read_transport,
+                )
+                compute_ms = (time.perf_counter() - t0) * 1000
+                if compute_ms > interval * 1000 * self.settings.ws_compute_warn_ratio:
+                    logger.warning(
+                        "Orderbook tick slow watchlist_id=%s %s/%s compute_ms=%.1f interval=%.1fs",
+                        target.watchlist_id,
+                        target.exchange,
+                        target.base_symbol,
+                        compute_ms,
+                        interval,
+                    )
+                features = tick.features
+                raw_row = tick.raw_row
+                feature_row = OrderbookFeatureRow(
+                    activity_symbol_id=target.activity_symbol_id,
+                    ts=ts,
+                    exchange=target.exchange,
+                    best_bid=parse_float(features.get("best_bid")),
+                    best_ask=parse_float(features.get("best_ask")),
+                    mid=parse_float(features.get("mid")),
+                    spread_bps=parse_float(features.get("spread_bps")),
+                    depth_bid_25bps=parse_float(features.get("depth_bid_25bps")),
+                    depth_ask_25bps=parse_float(features.get("depth_ask_25bps")),
+                    impact_buy_500=parse_float(features.get("impact_buy_500")),
+                    impact_sell_500=parse_float(features.get("impact_sell_500")),
+                    impact_buy_1000=parse_float(features.get("impact_buy_1000")),
+                    impact_sell_1000=parse_float(features.get("impact_sell_1000")),
+                )
+                await self.writer.enqueue(MarketSample(kind="orderbook_raw", row=raw_row))
+                await self.writer.enqueue(MarketSample(kind="orderbook", row=feature_row))
+                self.db.touch_recording_log(log_id)
+                self._record_tick_success(target.watchlist_id)
+            except Exception as exc:
+                if await self._handle_loop_tick_error(target, log_id, exc, loop_name="orderbook"):
+                    return
             if await self._check_and_finalize(target, log_id):
                 return
             await self._interruptible_sleep(target.watchlist_id, interval)
@@ -255,31 +395,38 @@ class ActivityRecorder:
         while not self._finalized.get(target.watchlist_id):
             if await self._check_and_finalize(target, log_id):
                 return
+            if await self._wait_if_exchange_down(target, log_id):
+                continue
             mode = self._resolve_mode(target)
             interval = self._basis_interval(mode)
-            transport = await self._sync_ws_transport(target, log_id)
-            read_transport: Literal["rest", "ws", "ws_warmup"] = (
-                "rest" if transport == "ws_warmup" else transport
-            )
-            ts = now_ms()
-            spot_mid, perp_mid, basis, basis_bps = await gather_basis(
-                self.market,
-                target.exchange,
-                target.spot_symbol,
-                target.perp_symbol,
-                transport=read_transport,
-            )
-            row = BasisSnapshotRow(
-                activity_symbol_id=target.activity_symbol_id,
-                ts=ts,
-                exchange=target.exchange,
-                spot_mid=spot_mid,
-                perp_mid=perp_mid,
-                basis=basis,
-                basis_bps=basis_bps,
-            )
-            await self.writer.enqueue(MarketSample(kind="basis", row=row))
-            self.db.touch_recording_log(log_id)
+            try:
+                transport = await self._sync_ws_transport(target, log_id)
+                read_transport: Literal["rest", "ws", "ws_warmup"] = (
+                    "rest" if transport == "ws_warmup" else transport
+                )
+                ts = now_ms()
+                spot_mid, perp_mid, basis, basis_bps = await gather_basis(
+                    self.market,
+                    target.exchange,
+                    target.spot_symbol,
+                    target.perp_symbol,
+                    transport=read_transport,
+                )
+                basis_row = BasisSnapshotRow(
+                    activity_symbol_id=target.activity_symbol_id,
+                    ts=ts,
+                    exchange=target.exchange,
+                    spot_mid=spot_mid,
+                    perp_mid=perp_mid,
+                    basis=basis,
+                    basis_bps=basis_bps,
+                )
+                await self.writer.enqueue(MarketSample(kind="basis", row=basis_row))
+                self.db.touch_recording_log(log_id)
+                self._record_tick_success(target.watchlist_id)
+            except Exception as exc:
+                if await self._handle_loop_tick_error(target, log_id, exc, loop_name="basis"):
+                    return
             if await self._check_and_finalize(target, log_id):
                 return
             await self._interruptible_sleep(target.watchlist_id, interval)
@@ -288,36 +435,46 @@ class ActivityRecorder:
         while not self._finalized.get(target.watchlist_id):
             if await self._check_and_finalize(target, log_id):
                 return
+            if await self._wait_if_exchange_down(target, log_id):
+                continue
             mode = self._resolve_mode(target)
             interval = self._funding_interval(mode)
-            ts = now_ms()
-            funding_rate, next_funding_time, _ = await self.market.fetch_funding(
-                target.exchange,
-                target.perp_symbol,
-            )
-            self._next_funding_time[target.watchlist_id] = next_funding_time
-            row = FundingSnapshotRow(
-                activity_symbol_id=target.activity_symbol_id,
-                ts=ts,
-                exchange=target.exchange,
-                funding_rate=funding_rate,
-                next_funding_time=next_funding_time,
-            )
-            await self.writer.enqueue(MarketSample(kind="funding", row=row))
-            self.db.touch_recording_log(log_id)
-            if funding_rate is not None and abs(funding_rate) >= self.settings.extreme_funding_threshold:
-                await self.notifier.notify(
-                    notification_type="extreme_funding_detected",
-                    message=(
-                        f"Extreme funding detected\n"
-                        f"exchange={target.exchange}\n"
-                        f"symbol={target.perp_symbol}\n"
-                        f"funding_rate={funding_rate:.6f}"
-                    ),
-                    activity_id=target.activity_id,
-                    activity_symbol_id=target.activity_symbol_id,
-                    exchange=target.exchange,
+            try:
+                ts = now_ms()
+                fetched_rate, fetched_next_funding, _ = await self.market.fetch_funding(
+                    target.exchange,
+                    target.perp_symbol,
                 )
+                self._next_funding_time[target.watchlist_id] = fetched_next_funding
+                funding_row = FundingSnapshotRow(
+                    target.activity_symbol_id,
+                    ts,
+                    target.exchange,
+                    fetched_rate,
+                    fetched_next_funding,
+                )
+                await self.writer.enqueue(MarketSample(kind="funding", row=funding_row))
+                self.db.touch_recording_log(log_id)
+                if (
+                    fetched_rate is not None
+                    and abs(fetched_rate) >= self.settings.extreme_funding_threshold
+                ):
+                    await self.notifier.notify(
+                        notification_type="extreme_funding_detected",
+                        message=(
+                            f"Extreme funding detected\n"
+                            f"exchange={target.exchange}\n"
+                            f"symbol={target.perp_symbol}\n"
+                            f"funding_rate={fetched_rate:.6f}"
+                        ),
+                        activity_id=target.activity_id,
+                        activity_symbol_id=target.activity_symbol_id,
+                        exchange=target.exchange,
+                    )
+                self._record_tick_success(target.watchlist_id)
+            except Exception as exc:
+                if await self._handle_loop_tick_error(target, log_id, exc, loop_name="funding"):
+                    return
             if await self._check_and_finalize(target, log_id):
                 return
             await self._interruptible_sleep(target.watchlist_id, interval)

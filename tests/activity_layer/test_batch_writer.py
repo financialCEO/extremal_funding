@@ -4,10 +4,11 @@ import asyncio
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from activity_layer.batch_writer import ActivityBatchWriter
+from activity_layer.batch_writer import ActivityBatchWriter, BatchWriterFatalError
 from activity_layer.config import ActivitySettings
 from activity_layer.db import ActivityDatabase
 from activity_layer.models import BasisSnapshotRow, FundingSnapshotRow, MarketSample, OrderbookFeatureRow
@@ -153,6 +154,64 @@ class BatchWriterShutdownTests(unittest.IsolatedAsyncioTestCase):
                     await self.writer._flush_once()
         self.assertEqual(len(self.writer._funding_buffer), 1)
         self.assertEqual(_count_rows(self.db, "funding_snapshots"), 0)
+
+
+class BatchWriterFatalTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.db = ActivityDatabase(Path(self._tmpdir.name) / "test.db")
+        self.symbol_id = _seed_activity_symbol(self.db)
+        settings = replace(ActivitySettings(), writer_max_consecutive_flush_failures=2)
+        self.writer = ActivityBatchWriter(settings, self.db)
+
+    async def asyncTearDown(self) -> None:
+        _close_db(self.db)
+        self._tmpdir.cleanup()
+
+    def _append_funding_row(self) -> None:
+        self.writer._funding_buffer.append(
+            FundingSnapshotRow(
+                activity_symbol_id=self.symbol_id,
+                ts=3000,
+                exchange="bybit",
+                funding_rate=0.0002,
+                next_funding_time=4000,
+            )
+        )
+
+    async def test_fatal_after_consecutive_flush_failures(self) -> None:
+        self._append_funding_row()
+        with patch.object(
+            self.db,
+            "insert_market_batch",
+            side_effect=RuntimeError("db down"),
+        ):
+            with patch("activity_layer.batch_writer._FLUSH_RETRY_INITIAL_S", 0.01):
+                with self.assertLogs("activity_layer.batch_writer", level="ERROR"):
+                    await self.writer._flush_once()
+                self._append_funding_row()
+                with self.assertRaises(BatchWriterFatalError) as ctx:
+                    await self.writer._flush_once()
+        exc = ctx.exception
+        self.assertEqual(exc.consecutive_flush_failures, 2)
+        self.assertGreaterEqual(exc.buffered_rows, 1)
+
+    async def test_successful_flush_resets_failure_counter(self) -> None:
+        self._append_funding_row()
+        with patch.object(
+            self.db,
+            "insert_market_batch",
+            side_effect=RuntimeError("db down"),
+        ):
+            with patch("activity_layer.batch_writer._FLUSH_RETRY_INITIAL_S", 0.01):
+                await self.writer._flush_once()
+        self.assertEqual(self.writer._consecutive_flush_failures, 1)
+        self.assertEqual(len(self.writer._funding_buffer), 1)
+
+        with patch("activity_layer.batch_writer._FLUSH_RETRY_INITIAL_S", 0.01):
+            await self.writer._flush_once()
+        self.assertEqual(self.writer._consecutive_flush_failures, 0)
+        self.assertEqual(_count_rows(self.db, "funding_snapshots"), 1)
 
 
 class MarketBatchTransactionTests(unittest.TestCase):

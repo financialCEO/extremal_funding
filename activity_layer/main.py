@@ -5,9 +5,10 @@ import asyncio
 import logging
 import sys
 
+import httpx
 from loguru import logger
 
-from activity_layer.batch_writer import ActivityBatchWriter
+from activity_layer.batch_writer import ActivityBatchWriter, BatchWriterFatalError
 from activity_layer.classifier import classify_activity
 from activity_layer.config import settings
 from activity_layer.db import ActivityDatabase
@@ -17,7 +18,9 @@ from activity_layer.exchange_announcements.okx_announcements import OkxAnnouncem
 from activity_layer.instrument_resolver import InstrumentResolver
 from activity_layer.models import RawActivity, ResolvedInstrument
 from activity_layer.recorder import ActivityRecorder, WatchlistTarget
+from activity_layer.resilience import ExchangeHealthTracker, run_guarded_loop
 from activity_layer.telegram_notifier import TelegramNotifier
+from exchanges.common.reconnect import ReconnectBackoff
 
 
 def _resolved_for_listing_activity(
@@ -64,7 +67,14 @@ class ActivityDaemon:
         self.resolver = InstrumentResolver(settings)
         self.notifier = TelegramNotifier(settings, db)
         self.writer = ActivityBatchWriter(settings, db)
-        self.recorder = ActivityRecorder(settings, db, self.writer, self.notifier)
+        self.exchange_health = ExchangeHealthTracker(settings)
+        self.recorder = ActivityRecorder(
+            settings,
+            db,
+            self.writer,
+            self.notifier,
+            exchange_health=self.exchange_health,
+        )
         self._clients = {
             "bybit": BybitAnnouncementClient(settings),
             "okx": OkxAnnouncementClient(settings),
@@ -78,7 +88,7 @@ class ActivityDaemon:
         logger.info("Database: {}", settings.db_path)
         logger.info("Enabled exchanges: {}", sorted(settings.enabled_exchanges))
         self._stop_event.clear()
-        writer_task = asyncio.create_task(self.writer.start(self._stop_event), name="batch_writer")
+        writer_task = asyncio.create_task(self._run_batch_writer(), name="batch_writer")
         background_tasks = [
             asyncio.create_task(self._instrument_refresh_loop(), name="instrument_refresh"),
             asyncio.create_task(self._announcement_poll_loop(), name="announcement_poll"),
@@ -89,6 +99,29 @@ class ActivityDaemon:
             await asyncio.gather(writer_task, *background_tasks)
         finally:
             await self._graceful_shutdown(writer_task, background_tasks)
+
+    async def _run_batch_writer(self) -> None:
+        try:
+            await self.writer.start(self._stop_event)
+        except BatchWriterFatalError as exc:
+            await self._notify_batch_writer_fatal(exc)
+            raise
+
+    async def _notify_batch_writer_fatal(self, exc: BatchWriterFatalError) -> None:
+        cause = exc.cause
+        cause_text = f"{type(cause).__name__}: {cause}" if cause is not None else "unknown"
+        await self.notifier.notify(
+            notification_type="batch_writer_fatal",
+            message=(
+                "Activity batch writer stopped — market data is not being persisted\n"
+                f"consecutive_flush_failures={exc.consecutive_flush_failures}\n"
+                f"queue_size={exc.queue_size}\n"
+                f"buffered_rows={exc.buffered_rows}\n"
+                f"last_error={cause_text}\n"
+                "daemon shutting down"
+            ),
+        )
+        logger.critical("Batch writer fatal: %s", exc)
 
     async def _graceful_shutdown(
         self,
@@ -113,25 +146,102 @@ class ActivityDaemon:
             return
 
     async def _instrument_refresh_loop(self) -> None:
-        while not self._stop_event.is_set():
-            await self.resolver.refresh(set(settings.enabled_exchanges))
-            await self._retry_pending_instruments()
-            await self._interruptible_sleep(settings.instrument_refresh_interval_s)
+        loop_backoff = ReconnectBackoff(
+            initial_s=settings.daemon_loop_error_backoff_initial_s,
+            max_s=settings.daemon_loop_error_backoff_max_s,
+        )
+        await run_guarded_loop(
+            "instrument_refresh",
+            self._stop_event,
+            settings.instrument_refresh_interval_s,
+            self._refresh_instruments_isolated,
+            interruptible_sleep=self._interruptible_sleep,
+            error_backoff=loop_backoff,
+        )
 
     async def _announcement_poll_loop(self) -> None:
-        while not self._stop_event.is_set():
-            await self._poll_announcements()
-            await self._interruptible_sleep(settings.announcement_poll_interval_s)
+        loop_backoff = ReconnectBackoff(
+            initial_s=settings.daemon_loop_error_backoff_initial_s,
+            max_s=settings.daemon_loop_error_backoff_max_s,
+        )
+        await run_guarded_loop(
+            "announcement_poll",
+            self._stop_event,
+            settings.announcement_poll_interval_s,
+            self._poll_announcements,
+            interruptible_sleep=self._interruptible_sleep,
+            error_backoff=loop_backoff,
+        )
 
     async def _watchlist_sync_loop(self) -> None:
-        while not self._stop_event.is_set():
-            await self._sync_recorders()
-            await self._interruptible_sleep(settings.daemon_loop_interval_s)
+        loop_backoff = ReconnectBackoff(
+            initial_s=settings.daemon_loop_error_backoff_initial_s,
+            max_s=settings.daemon_loop_error_backoff_max_s,
+        )
+        await run_guarded_loop(
+            "watchlist_sync",
+            self._stop_event,
+            settings.daemon_loop_interval_s,
+            self._sync_recorders,
+            interruptible_sleep=self._interruptible_sleep,
+            error_backoff=loop_backoff,
+        )
 
     async def _recording_mode_sync_loop(self) -> None:
-        while not self._stop_event.is_set():
-            self.recorder.sync_recording_modes()
-            await self._interruptible_sleep(settings.recording_mode_sync_interval_s)
+        loop_backoff = ReconnectBackoff(
+            initial_s=settings.daemon_loop_error_backoff_initial_s,
+            max_s=settings.daemon_loop_error_backoff_max_s,
+        )
+        await run_guarded_loop(
+            "recording_mode_sync",
+            self._stop_event,
+            settings.recording_mode_sync_interval_s,
+            self._sync_recording_modes_safe,
+            interruptible_sleep=self._interruptible_sleep,
+            error_backoff=loop_backoff,
+        )
+
+    async def _sync_recording_modes_safe(self) -> None:
+        self.recorder.sync_recording_modes()
+
+    async def _refresh_instruments_isolated(self) -> None:
+        timeout = settings.http_timeout_s
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            for exchange in sorted(settings.enabled_exchanges):
+                if not self.exchange_health.is_available(exchange):
+                    logger.info("Skipping instrument refresh for down exchange %s", exchange)
+                    continue
+                try:
+                    await self.resolver.refresh_exchange(exchange, client)
+                except Exception:
+                    logger.exception("%s instrument refresh failed", exchange)
+                    if self.exchange_health.record_failure(exchange):
+                        await self._notify_exchange_down(exchange, context="instrument_refresh")
+                        await self.recorder.release_ws_for_exchange(exchange)
+                    continue
+                if self.exchange_health.record_success(exchange):
+                    await self._notify_exchange_recovered(exchange)
+
+        await self._retry_pending_instruments()
+
+    async def _notify_exchange_down(self, exchange: str, *, context: str) -> None:
+        await self.notifier.notify(
+            notification_type="exchange_down",
+            message=(
+                f"Exchange marked down\n"
+                f"exchange={exchange}\n"
+                f"context={context}\n"
+                f"failures>={settings.exchange_max_consecutive_failures}"
+            ),
+            exchange=exchange,
+        )
+
+    async def _notify_exchange_recovered(self, exchange: str) -> None:
+        await self.notifier.notify(
+            notification_type="exchange_recovered",
+            message=f"Exchange recovered\nexchange={exchange}",
+            exchange=exchange,
+        )
 
     async def _poll_announcements(self) -> None:
         logger.info(
@@ -139,6 +249,9 @@ class ActivityDaemon:
             ", ".join(sorted(settings.enabled_exchanges)),
         )
         for exchange in sorted(settings.enabled_exchanges):
+            if not self.exchange_health.is_available(exchange):
+                logger.info("Skipping announcement poll for down exchange %s", exchange)
+                continue
             client = self._clients.get(exchange)
             if client is None:
                 continue
@@ -146,9 +259,21 @@ class ActivityDaemon:
                 activities = await client.fetch_latest()
             except Exception:
                 logger.exception("{} announcement poll failed", exchange)
+                if self.exchange_health.record_failure(exchange):
+                    await self._notify_exchange_down(exchange, context="announcement_poll")
+                    await self.recorder.release_ws_for_exchange(exchange)
                 continue
+            if self.exchange_health.record_success(exchange):
+                await self._notify_exchange_recovered(exchange)
             for raw in activities:
-                await self._process_activity(raw)
+                try:
+                    await self._process_activity(raw)
+                except Exception:
+                    logger.exception(
+                        "Failed to process activity exchange=%s dedup_key=%s",
+                        raw.exchange,
+                        raw.dedup_key,
+                    )
 
     async def _process_activity(self, raw: RawActivity) -> None:
         if self.db.activity_exists(raw.exchange, raw.dedup_key):
