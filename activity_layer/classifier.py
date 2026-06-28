@@ -32,10 +32,53 @@ _EARN_PATTERNS = (
     r"\bairdrop\b",
 )
 
+_SYMBOL_STOP_WORDS = frozenset(
+    {
+        "USDT",
+        "USD",
+        "USDC",
+        "THE",
+        "AND",
+        "FOR",
+        "ON",
+        "SPOT",
+        "PERP",
+        "SWAP",
+        "LIST",
+        "LISTS",
+        "LISTING",
+        "BYBIT",
+        "OKX",
+        "MEXC",
+        "GATE",
+        "WILL",
+        "NEW",
+        "TRADING",
+        "FUTURES",
+        "CONTRACT",
+        "CONTRACTS",
+        "SHARE",
+        "WIN",
+        "EARN",
+    }
+)
+
+_USDT_PATTERNS = (
+    r"\b([A-Z0-9]{2,15})USDT\b",
+    r"\b([A-Z0-9]{2,15})-USDT-SWAP\b",
+    r"\b([A-Z0-9]{2,15})_USDT\b",
+)
+_LISTING_PAREN_PATTERN = re.compile(
+    r"\b(?:WILL\s+LIST|TO\s+LIST|LIST(?:ING|S)?)\b.{0,120}?\(([A-Z0-9]{2,15})\)"
+)
+_NEW_LISTING_PATTERN = re.compile(
+    r"\bNEW\s+LISTING\s*:?\s*(?:([A-Z0-9]{2,15})|\(([A-Z0-9]{2,15})\))"
+)
+
 
 def classify_activity(raw: RawActivity) -> ClassifiedActivity:
     text = f"{raw.title}\n{raw.description}".lower()
-    detected_symbols = extract_symbols(text.upper())
+    detected_symbols = extract_symbols(f"{raw.title}\n{raw.description}".upper())
     activity_type = "unclassified"
     rules_type = "unknown"
 
@@ -57,7 +100,7 @@ def classify_activity(raw: RawActivity) -> ClassifiedActivity:
         activity_type = "listing"
         rules_type = "unknown"
 
-    needs_review = activity_type == "unclassified" or rules_type == "unknown"
+    needs_review = activity_type == "unclassified" or not detected_symbols
     return ClassifiedActivity(
         activity_type=activity_type,
         rules_type=rules_type,
@@ -69,21 +112,33 @@ def classify_activity(raw: RawActivity) -> ClassifiedActivity:
 def extract_symbols(text: str) -> list[str]:
     symbols: list[str] = []
     seen: set[str] = set()
+    upper = text.upper()
 
-    patterns = (
-        r"\b([A-Z0-9]{2,15})USDT\b",
-        r"\b([A-Z0-9]{2,15})-USDT-SWAP\b",
-        r"\b([A-Z0-9]{2,15})_USDT\b",
-    )
-    for pattern in patterns:
-        for match in re.finditer(pattern, text):
-            token = match.group(0)
-            base = match.group(1)
-            if base in {"USDT", "USD", "THE", "AND", "FOR"}:
-                continue
-            for candidate in (token, base):
-                if candidate not in seen:
-                    seen.add(candidate)
-                    symbols.append(candidate)
+    for pattern in _USDT_PATTERNS:
+        for match in re.finditer(pattern, upper):
+            _append_base(symbols, seen, match.group(1))
+
+    for match in _LISTING_PAREN_PATTERN.finditer(upper):
+        _append_base(symbols, seen, match.group(1))
+
+    for match in _NEW_LISTING_PATTERN.finditer(upper):
+        direct = match.group(1)
+        paren = match.group(2)
+        if direct:
+            _append_base(symbols, seen, direct)
+        if paren:
+            _append_base(symbols, seen, paren)
 
     return symbols[:20]
+
+
+def _append_base(symbols: list[str], seen: set[str], raw_base: str) -> None:
+    base = raw_base.upper().strip()
+    if len(base) < 2 or len(base) > 15:
+        return
+    if base in _SYMBOL_STOP_WORDS:
+        return
+    if base in seen:
+        return
+    seen.add(base)
+    symbols.append(base)

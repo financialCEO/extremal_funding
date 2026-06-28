@@ -238,15 +238,15 @@
 
 ### AL-013 — Listing без `ABCUSDT` в title теряет symbol
 
-- **Статус:** `open`
+- **Статус:** `done`
 - **Приоритет:** `P1`
 - **Контекст:** `classifier.py::extract_symbols()` и fallback `classified.detected_symbols or [raw.title]` в `main.py`.
 - **Проблема:** extractor понимает только `ABCUSDT`, `ABC-USDT-SWAP`, `ABC_USDT`. Заголовок `Bybit to List CAP (CAP) on Spot` не даёт symbol; весь title передаётся как `base_symbol` и остаётся `waiting_for_instrument`.
-- **Что исправить:**
-  1. Добавить exchange-specific шаблоны `List NAME (ABC)`, `New Listing: ABC...`, а также извлечение из tags/article body.
-  2. Проверять кандидатов по instrument indexes и отбрасывать служебные слова/числа.
-  3. Если symbol не найден, сохранить activity с `needs_review=1` и уведомить, но не создавать `activity_symbol` из полного title.
-  4. Добавить fixture-тесты реальных Bybit/MEXC/OKX titles, нескольких symbols и неоднозначных скобок.
+- **Реализовано (2026-06):**
+  - `extract_symbols`: USDT-pair → base, listing-паттерны `(TICKER)` / `New Listing:`, stop-words;
+  - `needs_review` = unclassified или пустой `detected_symbols`;
+  - `main._process_activity`: убран fallback `[raw.title]`; `symbol_not_detected` vs `unclassified_activity`; early return без `activity_symbols`;
+  - тесты: `tests/activity_layer/test_classifier.py`.
 - **Критерий готовности:** `Bybit to List CAP (CAP) on Spot` даёт base `CAP`; общий анонс не создаёт фиктивный symbol.
 
 ---

@@ -169,10 +169,23 @@ class ActivityDaemon:
             raw_type_key=raw.raw_type_key,
             raw_tags_json=raw.raw_tags_json,
         )
-        if classified.needs_review:
+        if classified.activity_type == "unclassified":
             await self.notifier.notify(
                 notification_type="unclassified_activity",
                 message=f"Unclassified activity needs review\n{raw.title}\n{raw.url}",
+                activity_id=activity_id,
+                exchange=raw.exchange,
+            )
+        elif not classified.detected_symbols:
+            await self.notifier.notify(
+                notification_type="symbol_not_detected",
+                message=(
+                    f"Symbol not detected\n"
+                    f"exchange={raw.exchange}\n"
+                    f"activity_type={classified.activity_type}\n"
+                    f"{raw.title}\n"
+                    f"{raw.url}"
+                ),
                 activity_id=activity_id,
                 exchange=raw.exchange,
             )
@@ -188,8 +201,9 @@ class ActivityDaemon:
                 activity_id=activity_id,
                 exchange=raw.exchange,
             )
-        symbols = classified.detected_symbols or [raw.title]
-        for token in symbols:
+        if not classified.detected_symbols:
+            return
+        for token in classified.detected_symbols:
             resolved = await self.resolver.resolve(raw.exchange, token)
             await self._register_symbol(
                 activity_id=activity_id,
