@@ -4,7 +4,14 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from activity_layer.env_file import load_env_file
+
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_env_file_override = os.getenv("ACTIVITY_ENV_FILE", "").strip()
+load_env_file(
+    Path(_env_file_override) if _env_file_override else PROJECT_ROOT / ".env",
+)
 SUPPORTED_ACTIVITY_EXCHANGES = frozenset({"bybit", "okx", "mexc"})
 
 
@@ -110,6 +117,7 @@ class ActivitySettings:
 
     telegram_bot_token: str = os.getenv("ACTIVITY_TELEGRAM_BOT_TOKEN", "")
     telegram_chat_id: str = os.getenv("ACTIVITY_TELEGRAM_CHAT_ID", "")
+    telegram_proxy: str = os.getenv("ACTIVITY_TELEGRAM_PROXY", "")
 
     bybit_safe_rps: float = _float_env("BYBIT_SAFE_RPS", 20.0)
     okx_public_safe_rps: float = _float_env("OKX_PUBLIC_SAFE_RPS", 8.0)

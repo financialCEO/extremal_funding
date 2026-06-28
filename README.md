@@ -762,11 +762,18 @@ Spot orderbook в базу не пишется. Он нужен только к�
 
 ### Запуск
 
+Секреты (Telegram, прокси) храни в `.env` в корне проекта — файл уже в `.gitignore`.
+Шаблон: скопируй `.env.example` → `.env` и заполни.
+
 ```powershell
 cd 'd:\. PROJECTS\extremal_funding'
+Copy-Item .env.example .env
+# отредактируй .env — ACTIVITY_TELEGRAM_* и ACTIVITY_TELEGRAM_PROXY
 .\.venv\Scripts\activate
 python -m activity_layer.main
 ```
+
+Переменные из shell имеют приоритет над `.env`. Альтернативный файл: `ACTIVITY_ENV_FILE=d:\path\activity.env` (только из shell).
 
 ### Тесты Activity Layer
 
@@ -832,9 +839,21 @@ MEXC_SPOT_WS_URL=wss://wbs-api.mexc.com/ws
 ACTIVITY_MEXC_WS_MAX_SUBS_PER_CONNECTION=30
 ACTIVITY_TELEGRAM_BOT_TOKEN=
 ACTIVITY_TELEGRAM_CHAT_ID=
+ACTIVITY_TELEGRAM_PROXY=http://127.0.0.1:8080
 ```
 
 Если Telegram env не заданы, уведомления только пишутся в лог.
+
+`ACTIVITY_TELEGRAM_PROXY` — опционально. Только для запросов к `api.telegram.org` (биржи и WS через прокси **не** идут). Пусто — прямое подключение.
+
+Форматы:
+
+```text
+http://host:port
+http://user:pass@host:port
+socks5://host:port          — нужен httpx[socks] из requirements.txt
+socks5://user:pass@host:port
+```
 
 Daemon поднимает **6** asyncio-task в `gather`:
 

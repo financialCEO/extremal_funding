@@ -38,7 +38,11 @@ class TelegramNotifier:
             "text": message,
             "disable_web_page_preview": False,
         }
-        async with httpx.AsyncClient(timeout=self.settings.http_timeout_s) as client:
+        proxy = self.settings.telegram_proxy.strip() or None
+        async with httpx.AsyncClient(
+            timeout=self.settings.http_timeout_s,
+            proxy=proxy,
+        ) as client:
             response = await client.post(url, json=payload)
             response.raise_for_status()
         self.db.insert_telegram_notification(
