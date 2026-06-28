@@ -160,6 +160,175 @@
 
 ---
 
+## Activity Layer — результаты полного ревью 2026-06-28
+
+### AL-009 — Instrument resolver выбирает не USDT perpetual
+
+- **Статус:** `done`
+- **Приоритет:** `P1`
+- **Контекст:** `activity_layer/instrument_resolver.py`, функции `_refresh_bybit()`, `_bybit_index()` и `_mexc_perp_index()`.
+- **Проблема:** индексы строятся только по `baseCoin`. Если у монеты есть несколько quote/contract-вариантов, более поздняя строка ответа молча перезаписывает правильный USDT perpetual.
+- **Подтверждено live-тестом:**
+  - Bybit `BTC` разрешился как spot `BTCUSD1` и perp `BTCUSDT-31JUL26` вместо `BTCUSDT`;
+  - MEXC `BTC` разрешился как perp `BTC_USD1` вместо `BTC_USDT`;
+  - Bybit linear endpoint вернул 500 строк и непустой `nextPageCursor`, который сейчас игнорируется.
+- **Реализовано (2026-06):**
+  - Bybit spot: только `status=Trading` + `quoteCoin=USDT`;
+  - Bybit linear: только `LinearPerpetual` + `settleCoin=USDT`; dated futures исключены;
+  - пагинация `instruments-info` по `nextPageCursor`;
+  - MEXC perp: `quoteCoin=USDT`, `settleCoin=USDT`, symbol `BASE_USDT`;
+  - коллизии base→symbol: warning, первый кандидат не перезаписывается;
+  - fixture-тесты: `tests/activity_layer/test_instrument_resolver.py` (9 tests).
+- **Критерий готовности:** Bybit BTC → `BTCUSDT/BTCUSDT`, MEXC BTC → `BTCUSDT/BTC_USDT`; dated/USDC/USD1 инструменты не попадают в индекс.
+
+---
+
+### AL-010 — MEXC announcements возвращает 0 событий
+
+- **Статус:** `open`
+- **Приоритет:** `P1`
+- **Контекст:** `activity_layer/exchange_announcements/mexc_announcements.py`, `_iter_items()`.
+- **Проблема:** текущий API отвечает HTTP 200 структурой `data[].details[]`. Парсер ожидает плоский `data`, передаёт в `_parse_item()` групповые объекты без `title` и получает пустой результат.
+- **Подтверждено live-тестом:** endpoint содержал реальные анонсы, а `MexcAnnouncementClient.fetch_latest()` вернул `count=0`.
+- **Что исправить:**
+  1. Поддержать flatten `data[].details[]`, сохранив совместимость с плоскими `data`, `result` и `announcements`.
+  2. При HTTP 200 с неожиданной непустой структурой писать warning с верхнеуровневыми ключами.
+  3. Добавить fixture-тест текущего MEXC payload и тесты пустого/повреждённого ответа.
+- **Критерий готовности:** `data[0].details[0]` создаёт `RawActivity` с корректными `title`, `url`, `postTime`, `language` и стабильным `dedup_key`.
+
+---
+
+### AL-011 — OKX announcements не проходит redirect и locale URL
+
+- **Статус:** `open`
+- **Приоритет:** `P1`
+- **Контекст:** `activity_layer/exchange_announcements/okx_announcements.py`, `fetch_latest()` и `_parse_help_html()`.
+- **Проблема:** страницы отвечают HTTP 302 на `/en-eu/help/...`, но клиент не использует `follow_redirects=True`. После ручного redirect HTML непустой, однако regex принимает только `href="/help/..."` и также возвращает 0.
+- **Что исправить:**
+  1. Включить `follow_redirects=True`.
+  2. Нормализовать `/help/...`, `/{locale}/help/...` и абсолютные OKX URL через `urljoin`/`urlparse`.
+  3. Парсить ссылки структурно либо расширить regex без привязки к одному locale.
+  4. Реализовать второй этап из `SOURCES.md`: открыть article URL и получить body для classification и извлечения symbol/start/end.
+  5. Если HTML непустой, но найдено 0 статей, писать warning об изменении структуры.
+  6. Добавить fixture-тесты redirect, обычного/locale URL и изменённой HTML-обёртки.
+- **Критерий готовности:** live/fixture-проверка возвращает непустой список уникальных OKX `RawActivity` с рабочими article URL.
+
+---
+
+### AL-012 — Batch writer теряет rows при ошибке и shutdown
+
+- **Статус:** `open`
+- **Приоритет:** `P1`
+- **Контекст:** `activity_layer/batch_writer.py` (`_consumer`, `_flusher`, `_flush`) и shutdown в `activity_layer/main.py`.
+- **Проблемы:** buffers очищаются до успешной записи; четыре таблицы пишутся отдельными транзакциями; consumer прекращает работу с непустой queue; daemon сразу отменяет writer task без drain/final flush.
+- **Подтверждено тестами:** воспроизведены потеря элемента в queue при stop и потеря funding buffer при искусственной ошибке записи raw orderbook.
+- **Что исправить:**
+  1. Сначала остановить recorder producers, затем дождаться `queue.join()`, передать sentinel, завершить consumer и final flush.
+  2. Удалять rows из buffers только после успешного commit; при transient error сохранять их для retry с backoff.
+  3. Сделать одну атомарную DB-операцию market batch через один connection/transaction либо явно определить допустимую частичность.
+  4. Не делать `task.cancel()` writer до завершения drain/flush.
+  5. Добавить тесты stop с непустой queue/buffers, ошибки каждого insert и успешного retry.
+- **Критерий готовности:** после graceful shutdown число enqueue rows равно числу строк БД; injected DB failure не удаляет rows и не оставляет непредусмотренный partial batch.
+
+---
+
+### AL-013 — Listing без `ABCUSDT` в title теряет symbol
+
+- **Статус:** `open`
+- **Приоритет:** `P1`
+- **Контекст:** `classifier.py::extract_symbols()` и fallback `classified.detected_symbols or [raw.title]` в `main.py`.
+- **Проблема:** extractor понимает только `ABCUSDT`, `ABC-USDT-SWAP`, `ABC_USDT`. Заголовок `Bybit to List CAP (CAP) on Spot` не даёт symbol; весь title передаётся как `base_symbol` и остаётся `waiting_for_instrument`.
+- **Что исправить:**
+  1. Добавить exchange-specific шаблоны `List NAME (ABC)`, `New Listing: ABC...`, а также извлечение из tags/article body.
+  2. Проверять кандидатов по instrument indexes и отбрасывать служебные слова/числа.
+  3. Если symbol не найден, сохранить activity с `needs_review=1` и уведомить, но не создавать `activity_symbol` из полного title.
+  4. Добавить fixture-тесты реальных Bybit/MEXC/OKX titles, нескольких symbols и неоднозначных скобок.
+- **Критерий готовности:** `Bybit to List CAP (CAP) on Spot` даёт base `CAP`; общий анонс не создаёт фиктивный symbol.
+
+---
+
+### AL-014 — WS recorder принимает устаревший стакан как актуальный
+
+- **Статус:** `open`
+- **Приоритет:** `P1`
+- **Контекст:** `exchanges/common/orderbook_state.py`, `activity_layer/market/provider.py::get_perp_book()` и WS processors.
+- **Проблема:** проверяется только `state.is_ready`; давность последнего update не контролируется. После остановки сообщений/reconnect recorder может писать последний стакан как новые snapshots.
+- **Подтверждено тестом:** state с `is_ready=True` и заведомо старым `ts_exchange=1` был возвращён как нормальный WS book.
+- **Что исправить:**
+  1. Хранить локальный timestamp последнего успешно применённого snapshot/delta.
+  2. Ввести configurable stale threshold по бирже/режиму.
+  3. При stale не записывать старые levels: вернуть unavailable, выполнить контролируемый REST fallback либо записать gap/source status.
+  4. Проверять freshness по каждому symbol, не по последнему сообщению общей connection.
+  5. После reconnect сбрасывать `is_ready` до нового snapshot.
+  6. Добавить тесты stale state, reconnect без snapshot и замолчавшего отдельного symbol.
+- **Критерий готовности:** старый state не создаёт snapshot с текущим `ts`; после нового snapshot запись восстанавливается.
+
+---
+
+### AL-015 — MEXC shard не освобождает symbols
+
+- **Статус:** `open`
+- **Приоритет:** `P2`
+- **Контекст:** `activity_layer/market/ws_pool.py::release()` и `activity_layer/market/ws_mexc.py::MexcShardPool`.
+- **Проблема:** `release()` удаляет refs/book/quote, но symbol остаётся в `symbol_shard` и `MexcShardRuntime.symbols`, занимая лимит и участвуя в reconnect/resubscribe.
+- **Подтверждено тестом:** после `ensure()` + `release()` `BTC_USDT` и `BTCUSDT` остались в futures/spot shard maps.
+- **Что исправить:**
+  1. Добавить `MexcShardPool.unassign(symbol)`.
+  2. При последнем ref удалить symbol и переподписать только затронутый shard.
+  3. Пустой shard остановить, дождаться task и удалить runtime.
+  4. Gap записывать только для log IDs затронутого shard, не для всех MEXC recordings.
+  5. Добавить тесты shared refs, removal последнего ref, пустого shard и повторного назначения.
+- **Критерий готовности:** после release последнего watchlist symbol отсутствует в shard maps/следующей подписке; пустой shard не держит task.
+
+---
+
+### AL-016 — WS остаётся активным после выхода из fast mode
+
+- **Статус:** `open`
+- **Приоритет:** `P2`
+- **Контекст:** `activity_layer/recorder.py`, `_resolve_transport()`, market loops и `release_ws()`.
+- **Проблема:** после `ws_warmup`/`funding_window` подписка не освобождается при возврате в `normal`; `release_ws()` вызывается только при полном завершении recorder.
+- **Что исправить:**
+  1. Централизованно отслеживать transport каждого watchlist и переходы `REST -> warmup/WS -> REST`.
+  2. На переходе в REST вызывать `release_ws()` один раз, без гонки между orderbook и basis loops.
+  3. Сохранить новый warmup перед следующим funding window.
+  4. Добавить тест последовательности modes и числа subscriptions до/во время/после окна.
+- **Критерий готовности:** после funding window subscriptions очищены; перед следующим окном WS снова прогревается и получает snapshot.
+
+---
+
+### AL-017 — Transient API error может остановить весь daemon
+
+- **Статус:** `open`
+- **Приоритет:** `P1`
+- **Контекст:** `main.py::_instrument_refresh_loop()`, `InstrumentResolver.refresh()` и `ActivityRecorder._record_symbol()`.
+- **Проблемы:** ошибка refresh одной биржи завершает task и через общий `gather` отменяет daemon; единичная recorder-ошибка переводит watchlist в permanent `failed`.
+- **Что исправить:**
+  1. Выполнять refresh изолированно по биржам.
+  2. После transient network/API errors продолжать loop с bounded exponential backoff.
+  3. Добавить supervisor/restart долгоживущих tasks либо обработку исключений внутри каждого loop.
+  4. Разделить transient и terminal recorder errors; `failed` ставить только после лимита последовательных ошибок или некорректного контракта данных.
+  5. При восстановимой ошибке сохранять open log и recording gap.
+  6. Добавить тест падения каждого client и восстановления без остановки остальных tasks.
+- **Критерий готовности:** timeout Bybit не останавливает OKX/MEXC, writer и watchlist sync; после восстановления Bybit продолжает автоматически.
+
+---
+
+### AL-018 — Нет автоматических тестов Activity Layer
+
+- **Статус:** `open`
+- **Приоритет:** `P2`
+- **Контекст:** `python -m unittest discover -v` завершился с `Ran 0 tests`; compile/import smoke проходит, но бизнес-контракты не защищены.
+- **Что исправить:**
+  1. Добавить `tests/activity_layer/` без live network по умолчанию.
+  2. Покрыть classifier/symbol extraction, instrument indexes/pagination, announcement fixtures, DB round-trip, batch writer failure/shutdown, orderbook snapshot/delta, WS freshness, shard lifecycle и recorder mode transitions.
+  3. Live-smoke Bybit/OKX/MEXC вынести в отдельную opt-in команду/marker.
+  4. Зафиксировать команду тестов в README; новый test framework/dependency сначала отдельно согласовать.
+  5. Добавить compile/import smoke и `git diff --check` в локальную/CI-проверку.
+- **Критерий готовности:** одна команда запускает ненулевой набор детерминированных тестов без сети; AL-009—AL-017 имеют regression coverage.
+
+---
+
 ## Шаблон для новых записей
 
 ```markdown

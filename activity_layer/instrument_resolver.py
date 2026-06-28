@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 import httpx
 
@@ -10,6 +11,10 @@ from app.rate_limiter import TokenBucket
 
 
 logger = logging.getLogger(__name__)
+
+_BYBIT_ACTIVE_STATUS = "Trading"
+_BYBIT_LINEAR_PERPETUAL = "LinearPerpetual"
+_USDT = "USDT"
 
 
 class InstrumentResolver:
@@ -80,22 +85,20 @@ class InstrumentResolver:
         )
 
     async def _refresh_bybit(self, client: httpx.AsyncClient) -> None:
-        await self._bybit_limiter.acquire()
-        spot_resp = await client.get(
-            f"{self.settings.bybit_rest_base_url}/v5/market/instruments-info",
-            params={"category": "spot"},
+        spot_items = await _fetch_bybit_instrument_items(
+            client,
+            self.settings.bybit_rest_base_url,
+            self._bybit_limiter,
+            category="spot",
         )
-        spot_resp.raise_for_status()
-        spot_payload = spot_resp.json()
-        await self._bybit_limiter.acquire()
-        linear_resp = await client.get(
-            f"{self.settings.bybit_rest_base_url}/v5/market/instruments-info",
-            params={"category": "linear"},
+        linear_items = await _fetch_bybit_instrument_items(
+            client,
+            self.settings.bybit_rest_base_url,
+            self._bybit_limiter,
+            category="linear",
         )
-        linear_resp.raise_for_status()
-        linear_payload = linear_resp.json()
-        self._bybit_spot = _bybit_index(spot_payload)
-        self._bybit_linear = _bybit_index(linear_payload)
+        self._bybit_spot = _bybit_spot_index(spot_items)
+        self._bybit_linear = _bybit_linear_index(linear_items)
         logger.info(
             "Bybit instruments refreshed: spot=%s linear=%s",
             len(self._bybit_spot),
@@ -117,8 +120,8 @@ class InstrumentResolver:
         )
         swap_resp.raise_for_status()
         swap_payload = swap_resp.json()
-        self._okx_spot = _okx_index(spot_payload, quote_suffix="USDT")
-        self._okx_swap = _okx_index(swap_payload, quote_suffix="USDT")
+        self._okx_spot = _okx_index(spot_payload, quote_suffix=_USDT, scope="okx_spot")
+        self._okx_swap = _okx_index(swap_payload, quote_suffix=_USDT, scope="okx_swap")
         logger.info("OKX instruments refreshed: spot=%s swap=%s", len(self._okx_spot), len(self._okx_swap))
 
     async def _refresh_mexc(self, client: httpx.AsyncClient) -> None:
@@ -135,55 +138,147 @@ class InstrumentResolver:
         logger.info("MEXC instruments refreshed: spot=%s perp=%s", len(self._mexc_spot), len(self._mexc_perp))
 
 
-def _bybit_index(payload: dict) -> dict[str, str]:
+async def _fetch_bybit_instrument_items(
+    client: httpx.AsyncClient,
+    base_url: str,
+    limiter: TokenBucket,
+    *,
+    category: str,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    cursor: str | None = None
+    url = f"{base_url}/v5/market/instruments-info"
+    while True:
+        await limiter.acquire()
+        params: dict[str, str] = {"category": category}
+        if cursor:
+            params["cursor"] = cursor
+        response = await client.get(url, params=params)
+        response.raise_for_status()
+        payload = response.json()
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            break
+        page_items = result.get("list")
+        if isinstance(page_items, list):
+            for item in page_items:
+                if isinstance(item, dict):
+                    items.append(item)
+        next_cursor = str(result.get("nextPageCursor") or "").strip()
+        if not next_cursor:
+            break
+        cursor = next_cursor
+    return items
+
+
+def _register_index_entry(
+    result: dict[str, str],
+    *,
+    base: str,
+    symbol: str,
+    scope: str,
+) -> None:
+    key = base.upper()
+    existing = result.get(key)
+    if existing is None:
+        result[key] = symbol
+        return
+    if existing == symbol:
+        return
+    logger.warning(
+        "Instrument index collision scope=%s base=%s kept=%s ignored=%s",
+        scope,
+        key,
+        existing,
+        symbol,
+    )
+
+
+def _bybit_spot_index(items: list[dict[str, Any]]) -> dict[str, str]:
     result: dict[str, str] = {}
-    for item in payload.get("result", {}).get("list", []):
-        if str(item.get("status")) != "Trading":
+    for item in items:
+        if str(item.get("status")) != _BYBIT_ACTIVE_STATUS:
+            continue
+        if str(item.get("quoteCoin") or "") != _USDT:
             continue
         base = str(item.get("baseCoin") or "")
         symbol = str(item.get("symbol") or "")
-        if base and symbol:
-            result[base.upper()] = symbol
+        if not base or not symbol:
+            continue
+        _register_index_entry(result, base=base, symbol=symbol, scope="bybit_spot")
     return result
 
 
-def _okx_index(payload: dict, *, quote_suffix: str) -> dict[str, str]:
+def _bybit_linear_index(items: list[dict[str, Any]]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for item in items:
+        if str(item.get("status")) != _BYBIT_ACTIVE_STATUS:
+            continue
+        if str(item.get("contractType") or "") != _BYBIT_LINEAR_PERPETUAL:
+            continue
+        if str(item.get("settleCoin") or "") != _USDT:
+            continue
+        base = str(item.get("baseCoin") or "")
+        symbol = str(item.get("symbol") or "")
+        if not base or not symbol:
+            continue
+        _register_index_entry(result, base=base, symbol=symbol, scope="bybit_linear")
+    return result
+
+
+def _okx_index(payload: dict[str, Any], *, quote_suffix: str, scope: str) -> dict[str, str]:
     result: dict[str, str] = {}
     for item in payload.get("data", []):
+        if not isinstance(item, dict):
+            continue
         if str(item.get("state")) not in {"live", "preopen"}:
             continue
         inst_id = str(item.get("instId") or "")
         if not inst_id.endswith(f"-{quote_suffix}") and f"-{quote_suffix}-" not in inst_id:
             continue
         base = str(item.get("baseCcy") or inst_id.split("-", 1)[0]).upper()
-        if base:
-            result[base] = inst_id
+        if not base:
+            continue
+        _register_index_entry(result, base=base, symbol=inst_id, scope=scope)
     return result
 
 
-def _mexc_spot_index(payload: dict) -> dict[str, str]:
+def _mexc_spot_index(payload: dict[str, Any]) -> dict[str, str]:
     result: dict[str, str] = {}
     for item in payload.get("symbols", []):
+        if not isinstance(item, dict):
+            continue
         if str(item.get("status")) != "1":
             continue
-        if str(item.get("quoteAsset")) != "USDT":
+        if str(item.get("quoteAsset")) != _USDT:
             continue
         if not item.get("isSpotTradingAllowed", True):
             continue
         base = str(item.get("baseAsset") or "")
         symbol = str(item.get("symbol") or "")
-        if base and symbol:
-            result[base.upper()] = symbol
+        if not base or not symbol:
+            continue
+        _register_index_entry(result, base=base, symbol=symbol, scope="mexc_spot")
     return result
 
 
-def _mexc_perp_index(payload: dict) -> dict[str, str]:
+def _mexc_perp_index(payload: dict[str, Any]) -> dict[str, str]:
     result: dict[str, str] = {}
     for item in payload.get("data", []):
+        if not isinstance(item, dict):
+            continue
         if str(item.get("state")) not in {"0", "1", "enabled", "online", "NORMAL"}:
             continue
         base = str(item.get("baseCoin") or "")
         symbol = str(item.get("symbol") or "")
-        if base and symbol:
-            result[base.upper()] = symbol
+        if not base or not symbol:
+            continue
+        if str(item.get("quoteCoin") or _USDT) != _USDT:
+            continue
+        if str(item.get("settleCoin") or _USDT) != _USDT:
+            continue
+        expected_symbol = f"{base.upper()}_USDT"
+        if symbol.upper() != expected_symbol:
+            continue
+        _register_index_entry(result, base=base, symbol=symbol, scope="mexc_perp")
     return result
