@@ -185,15 +185,17 @@
 
 ### AL-010 — MEXC announcements возвращает 0 событий
 
-- **Статус:** `open`
+- **Статус:** `done`
 - **Приоритет:** `P1`
 - **Контекст:** `activity_layer/exchange_announcements/mexc_announcements.py`, `_iter_items()`.
 - **Проблема:** текущий API отвечает HTTP 200 структурой `data[].details[]`. Парсер ожидает плоский `data`, передаёт в `_parse_item()` групповые объекты без `title` и получает пустой результат.
 - **Подтверждено live-тестом:** endpoint содержал реальные анонсы, а `MexcAnnouncementClient.fetch_latest()` вернул `count=0`.
-- **Что исправить:**
-  1. Поддержать flatten `data[].details[]`, сохранив совместимость с плоскими `data`, `result` и `announcements`.
-  2. При HTTP 200 с неожиданной непустой структурой писать warning с верхнеуровневыми ключами.
-  3. Добавить fixture-тест текущего MEXC payload и тесты пустого/повреждённого ответа.
+- **Реализовано (2026-06):**
+  - live API: `{code, msg, data: [{details: [...], totalPage}], timestamp}` — анонсы в `data[].details[]`;
+  - `_iter_items()` flatten `details[]` + backward compat с плоским `data`/`result`/`announcements`;
+  - проверка `code != 0` → warning и пустой список;
+  - warning при HTTP 200 / непустом payload, но 0 распарсенных items;
+  - fixture-тесты: `tests/activity_layer/test_mexc_announcements.py`.
 - **Критерий готовности:** `data[0].details[0]` создаёт `RawActivity` с корректными `title`, `url`, `postTime`, `language` и стабильным `dedup_key`.
 
 ---
