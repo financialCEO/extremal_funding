@@ -22,6 +22,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+@dataclass(slots=True)
+class UnassignResult:
+    shard_id: int
+    resubscribe: bool
+    remove_shard: bool
+
+
 @dataclass
 class MexcShardRuntime:
     stop: asyncio.Event
@@ -64,6 +71,37 @@ class MexcShardPool:
         self.symbol_shard[symbol] = shard_id
         self._next_shard_id += 1
         return shard_id
+
+    def unassign(self, symbol: str) -> UnassignResult | None:
+        shard_id = self.symbol_shard.pop(symbol, None)
+        if shard_id is None:
+            return None
+        shard = self.shards.get(shard_id)
+        if shard is None:
+            return None
+        shard.symbols.discard(symbol)
+        if shard.symbols:
+            return UnassignResult(shard_id=shard_id, resubscribe=True, remove_shard=False)
+        shard.stop.set()
+        shard.resubscribe.set()
+        return UnassignResult(shard_id=shard_id, resubscribe=False, remove_shard=True)
+
+    def resubscribe_shard(self, shard_id: int) -> None:
+        shard = self.shards.get(shard_id)
+        if shard is None:
+            return
+        shard.resubscribe.set()
+
+    async def finalize_empty_shard(self, shard_id: int) -> None:
+        shard = self.shards.get(shard_id)
+        if shard is None:
+            return
+        shard.stop.set()
+        shard.resubscribe.set()
+        task = shard.task
+        if task is not None and not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+        self.shards.pop(shard_id, None)
 
     def start_loop(self, pool: WsPool, symbol: str, *, restart: bool, spot: bool) -> None:
         if symbol not in self.symbol_shard:
@@ -128,7 +166,14 @@ async def run_futures_loop(pool: WsPool, shard_pool: MexcShardPool, shard_id: in
                 await connection.subscribe_depth(symbols)
                 backoff.reset()
                 if shard_pool.record_gaps and shard.disconnect_ts is not None:
-                    pool._record_gaps("mexc", shard.disconnect_ts, now_ms())
+                    symbols = set(shard_pool.symbols_for_shard(shard_id))
+                    log_ids = pool._active_log_ids_for_symbols("mexc", symbols)
+                    pool._record_gaps(
+                        "mexc",
+                        shard.disconnect_ts,
+                        now_ms(),
+                        log_ids=log_ids,
+                    )
                     shard.disconnect_ts = None
                 while not shard.stop.is_set():
                     try:

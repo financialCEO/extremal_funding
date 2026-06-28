@@ -8,7 +8,7 @@ from activity_layer.config import ActivitySettings
 from activity_layer.db import ActivityDatabase
 from activity_layer.market import ws_bybit, ws_okx
 from activity_layer.market.ws_loop import LoopControl, cancel_tasks, start_loop
-from activity_layer.market.ws_mexc import MexcShardPool
+from activity_layer.market.ws_mexc import MexcShardPool, UnassignResult
 from exchanges.bybit.orderbook import orderbook_topic
 from exchanges.common.orderbook_state import LiveOrderbookState
 
@@ -135,6 +135,8 @@ class WsPool:
         resubscribe = False
         spot_resubscribe = False
         spot_resubscribe_exchange: str | None = None
+        mexc_futures_action: UnassignResult | None = None
+        mexc_spot_action: UnassignResult | None = None
         async with self._lock:
             subscription = self._subscriptions.pop(watchlist_id, None)
             if subscription is None:
@@ -147,7 +149,10 @@ class WsPool:
                 if not refs:
                     self._symbol_refs.pop(key, None)
                     self._books.pop(key, None)
-                    resubscribe = True
+                    if exchange == "mexc":
+                        mexc_futures_action = self._mexc_futures.unassign(subscription.perp_symbol)
+                    else:
+                        resubscribe = True
             if subscription.spot_symbol:
                 spot_key = (subscription.exchange, subscription.spot_symbol)
                 spot_refs = self._spot_symbol_refs.get(spot_key)
@@ -157,18 +162,31 @@ class WsPool:
                         self._spot_symbol_refs.pop(spot_key, None)
                         self._spot_quotes.pop(spot_key, None)
                         self._spot_quote_updated_at.pop(spot_key, None)
-                        spot_resubscribe = True
                         spot_resubscribe_exchange = subscription.exchange
+                        if exchange == "mexc":
+                            mexc_spot_action = self._mexc_spot.unassign(subscription.spot_symbol)
+                        else:
+                            spot_resubscribe = True
         if resubscribe and exchange == "bybit":
             self._bybit.resubscribe.set()
         elif resubscribe and exchange == "okx":
             self._okx.resubscribe.set()
-        elif exchange == "mexc" and resubscribe:
-            self._mexc_futures.resubscribe_all()
+        elif mexc_futures_action is not None:
+            await self._apply_mexc_unassign(self._mexc_futures, mexc_futures_action)
         if spot_resubscribe and spot_resubscribe_exchange == "okx":
             self._okx.resubscribe.set()
-        elif spot_resubscribe and spot_resubscribe_exchange == "mexc":
-            self._mexc_spot.resubscribe_all()
+        elif mexc_spot_action is not None:
+            await self._apply_mexc_unassign(self._mexc_spot, mexc_spot_action)
+
+    async def _apply_mexc_unassign(
+        self,
+        shard_pool: MexcShardPool,
+        action: UnassignResult,
+    ) -> None:
+        if action.remove_shard:
+            await shard_pool.finalize_empty_shard(action.shard_id)
+        elif action.resubscribe:
+            shard_pool.resubscribe_shard(action.shard_id)
 
     async def shutdown(self) -> None:
         self._bybit.stop.set()
@@ -247,20 +265,38 @@ class WsPool:
             }
         )
 
-    def _record_gaps(self, exchange: str, from_ts: int, to_ts: int) -> None:
+    def _active_log_ids_for_symbols(self, exchange: str, symbols: set[str]) -> list[int]:
+        if not symbols:
+            return []
+        return sorted(
+            {
+                subscription.log_id
+                for subscription in self._subscriptions.values()
+                if subscription.exchange == exchange and subscription.perp_symbol in symbols
+            }
+        )
+
+    def _record_gaps(
+        self,
+        exchange: str,
+        from_ts: int,
+        to_ts: int,
+        *,
+        log_ids: list[int] | None = None,
+    ) -> None:
         gap = {
             "from_ts": from_ts,
             "to_ts": to_ts,
             "reason": "ws_disconnect",
             "exchange": exchange,
         }
-        log_ids = self._active_log_ids(exchange)
-        for log_id in log_ids:
+        target_log_ids = log_ids if log_ids is not None else self._active_log_ids(exchange)
+        for log_id in target_log_ids:
             self.db.append_recording_gap(log_id, gap)
         logger.warning(
             "Recorded WS gap for %s: from_ts=%s to_ts=%s logs=%s",
             exchange,
             from_ts,
             to_ts,
-            len(log_ids),
+            len(target_log_ids),
         )

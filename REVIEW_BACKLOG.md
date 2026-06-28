@@ -269,17 +269,15 @@
 
 ### AL-015 — MEXC shard не освобождает symbols
 
-- **Статус:** `open`
+- **Статус:** `done`
 - **Приоритет:** `P2`
 - **Контекст:** `activity_layer/market/ws_pool.py::release()` и `activity_layer/market/ws_mexc.py::MexcShardPool`.
 - **Проблема:** `release()` удаляет refs/book/quote, но symbol остаётся в `symbol_shard` и `MexcShardRuntime.symbols`, занимая лимит и участвуя в reconnect/resubscribe.
-- **Подтверждено тестом:** после `ensure()` + `release()` `BTC_USDT` и `BTCUSDT` остались в futures/spot shard maps.
-- **Что исправить:**
-  1. Добавить `MexcShardPool.unassign(symbol)`.
-  2. При последнем ref удалить symbol и переподписать только затронутый shard.
-  3. Пустой shard остановить, дождаться task и удалить runtime.
-  4. Gap записывать только для log IDs затронутого shard, не для всех MEXC recordings.
-  5. Добавить тесты shared refs, removal последнего ref, пустого shard и повторного назначения.
+- **Реализовано (2026-06):**
+  - `MexcShardPool.unassign()` / `finalize_empty_shard()` / `resubscribe_shard()`;
+  - `WsPool.release()` для MEXC — unassign perp+spot, resubscribe только затронутый shard, пустой shard останавливается;
+  - MEXC gap — `_active_log_ids_for_symbols()` только для symbol'ов упавшего shard;
+  - тесты: `tests/activity_layer/test_mexc_shard_pool.py`.
 - **Критерий готовности:** после release последнего watchlist symbol отсутствует в shard maps/следующей подписке; пустой shard не держит task.
 
 ---
