@@ -4,6 +4,7 @@ from typing import Any
 
 from exchanges.common.orderbook_state import LiveOrderbookState, _apply_delta, _levels_to_dict
 from exchanges.common.parsing import parse_float, parse_int
+from app.utils import now_ms
 
 
 def orderbook_subscribe_arg(inst_id: str, channel: str) -> dict[str, str]:
@@ -54,10 +55,12 @@ def apply_okx_orderbook_message(state: LiveOrderbookState, message: dict[str, An
             state.bids = _levels_to_dict(data.get("bids", []))
             state.asks = _levels_to_dict(data.get("asks", []))
             state.is_ready = True
+            state.mark_updated(now_ms())
             applied = True
         else:
             _apply_delta(state.bids, data.get("bids", []))
             _apply_delta(state.asks, data.get("asks", []))
             state.is_ready = True
+            state.mark_updated(now_ms())
             applied = True
     return applied

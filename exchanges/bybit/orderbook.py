@@ -4,6 +4,7 @@ from typing import Any
 
 from exchanges.common.parsing import parse_int
 from exchanges.common.orderbook_state import LiveOrderbookState, _apply_delta, _levels_to_dict
+from app.utils import now_ms
 
 
 def orderbook_topic(symbol: str, depth: int) -> str:
@@ -36,10 +37,12 @@ def apply_bybit_orderbook_message(state: LiveOrderbookState, message: dict[str, 
         state.bids = _levels_to_dict(data.get("b", []))
         state.asks = _levels_to_dict(data.get("a", []))
         state.is_ready = True
+        state.mark_updated(now_ms())
         return True
     if msg_type == "delta":
         _apply_delta(state.bids, data.get("b", []))
         _apply_delta(state.asks, data.get("a", []))
         state.is_ready = True
+        state.mark_updated(now_ms())
         return True
     return False

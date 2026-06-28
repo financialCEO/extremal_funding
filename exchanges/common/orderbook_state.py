@@ -27,7 +27,7 @@ class OrderbookState:
 class LiveOrderbookState:
     """Mutable orderbook fed by exchange WS snapshot/delta messages."""
 
-    __slots__ = ("symbol", "bids", "asks", "is_ready", "ts_exchange")
+    __slots__ = ("symbol", "bids", "asks", "is_ready", "ts_exchange", "updated_at_ms")
 
     def __init__(self, symbol: str) -> None:
         self.symbol = symbol
@@ -35,6 +35,17 @@ class LiveOrderbookState:
         self.asks: dict[str, str] = {}
         self.is_ready = False
         self.ts_exchange: int | None = None
+        self.updated_at_ms: int | None = None
+
+    def mark_updated(self, updated_at_ms: int) -> None:
+        self.updated_at_ms = updated_at_ms
+
+    def invalidate(self) -> None:
+        self.is_ready = False
+        self.bids.clear()
+        self.asks.clear()
+        self.ts_exchange = None
+        self.updated_at_ms = None
 
     def levels(self) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
         bid_levels = _dict_to_levels(self.bids, side="bid")
@@ -43,6 +54,15 @@ class LiveOrderbookState:
 
     def top_n(self, depth: int) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
         return OrderbookState(*self.levels()).top_n(depth)
+
+
+def is_book_fresh(state: LiveOrderbookState, *, max_age_ms: int, now_ms: int) -> bool:
+    if not state.is_ready:
+        return False
+    updated_at = state.updated_at_ms
+    if updated_at is None:
+        return False
+    return now_ms - updated_at <= max_age_ms
 
 
 def _dict_to_levels(book: dict[str, str], *, side: str) -> list[tuple[float, float]]:

@@ -124,6 +124,7 @@ class ActivitySettings:
     ws_reconnect_max_s: float = _float_env("ACTIVITY_WS_RECONNECT_MAX_S", 30.0)
     ws_okx_ping_interval_s: float = _float_env("ACTIVITY_WS_OKX_PING_INTERVAL_S", 15.0)
     ws_okx_stale_timeout_s: float = _float_env("ACTIVITY_WS_OKX_STALE_TIMEOUT_S", 30.0)
+    ws_book_stale_threshold_s: float = _float_env("ACTIVITY_WS_BOOK_STALE_THRESHOLD_S", 3.0)
     mexc_ws_max_subs_per_connection: int = _int_env("ACTIVITY_MEXC_WS_MAX_SUBS_PER_CONNECTION", 30)
     mexc_ws_ping_interval_s: float = _float_env("ACTIVITY_MEXC_WS_PING_INTERVAL_S", 15.0)
 

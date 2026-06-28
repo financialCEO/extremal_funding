@@ -60,6 +60,7 @@ class WsPool:
             record_gaps=False,
         )
         self._spot_quotes: dict[tuple[str, str], tuple[float | None, float | None]] = {}
+        self._spot_quote_updated_at: dict[tuple[str, str], int] = {}
         self._spot_symbol_refs: dict[tuple[str, str], set[int]] = {}
 
     async def ensure(self, target: WsBookTarget) -> None:
@@ -155,6 +156,7 @@ class WsPool:
                     if not spot_refs:
                         self._spot_symbol_refs.pop(spot_key, None)
                         self._spot_quotes.pop(spot_key, None)
+                        self._spot_quote_updated_at.pop(spot_key, None)
                         spot_resubscribe = True
                         spot_resubscribe_exchange = subscription.exchange
         if resubscribe and exchange == "bybit":
@@ -188,7 +190,47 @@ class WsPool:
         self._mexc_futures.clear()
         self._mexc_spot.clear()
         self._spot_quotes.clear()
+        self._spot_quote_updated_at.clear()
         self._spot_symbol_refs.clear()
+
+    def invalidate_books(self, exchange: str, symbols: set[str] | None = None) -> None:
+        for key, state in self._books.items():
+            if key[0] != exchange:
+                continue
+            if symbols is not None and key[1] not in symbols:
+                continue
+            state.invalidate()
+
+    def invalidate_spot_quotes(self, exchange: str, symbols: set[str] | None = None) -> None:
+        for key in list(self._spot_quotes.keys()):
+            if key[0] != exchange:
+                continue
+            if symbols is not None and key[1] not in symbols:
+                continue
+            self._spot_quotes.pop(key, None)
+            self._spot_quote_updated_at.pop(key, None)
+
+    def set_spot_quote(
+        self,
+        exchange: str,
+        symbol: str,
+        bid: float | None,
+        ask: float | None,
+        *,
+        updated_at_ms: int,
+    ) -> None:
+        key = (exchange, symbol)
+        self._spot_quotes[key] = (bid, ask)
+        self._spot_quote_updated_at[key] = updated_at_ms
+
+    def is_spot_quote_fresh(self, exchange: str, symbol: str, *, now_ms: int, max_age_ms: int) -> bool:
+        key = (exchange, symbol)
+        updated_at = self._spot_quote_updated_at.get(key)
+        if updated_at is None:
+            return False
+        if key not in self._spot_quotes:
+            return False
+        return now_ms - updated_at <= max_age_ms
 
     def get_book(self, exchange: str, perp_symbol: str) -> LiveOrderbookState | None:
         return self._books.get((exchange, perp_symbol))

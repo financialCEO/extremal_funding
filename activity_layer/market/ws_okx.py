@@ -61,7 +61,7 @@ def process_message(pool: WsPool, raw_message: str) -> None:
         symbol, bid, ask = parsed
         if bid is None and ask is None:
             return
-        pool._spot_quotes[("okx", symbol)] = (bid, ask)
+        pool.set_spot_quote("okx", symbol, bid, ask, updated_at_ms=now_ms())
         return
     if not channel.startswith("books") or not inst_id:
         return
@@ -82,6 +82,8 @@ async def run_loop(pool: WsPool, control: LoopControl) -> None:
             await asyncio.sleep(0.5)
             continue
         controlled_reconnect = False
+        pool.invalidate_books("okx")
+        pool.invalidate_spot_quotes("okx")
         try:
             async with OkxPublicWsConnection(
                 pool.settings.okx_ws_public_url,

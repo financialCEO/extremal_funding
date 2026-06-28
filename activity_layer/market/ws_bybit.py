@@ -53,6 +53,7 @@ async def run_loop(pool: WsPool, control: LoopControl) -> None:
             await asyncio.sleep(0.5)
             continue
         controlled_reconnect = False
+        pool.invalidate_books("bybit")
         try:
             async with BybitPublicWsConnection(
                 pool.settings.bybit_ws_public_linear_url,

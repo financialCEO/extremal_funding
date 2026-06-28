@@ -253,18 +253,16 @@
 
 ### AL-014 — WS recorder принимает устаревший стакан как актуальный
 
-- **Статус:** `open`
+- **Статус:** `done`
 - **Приоритет:** `P1`
 - **Контекст:** `exchanges/common/orderbook_state.py`, `activity_layer/market/provider.py::get_perp_book()` и WS processors.
 - **Проблема:** проверяется только `state.is_ready`; давность последнего update не контролируется. После остановки сообщений/reconnect recorder может писать последний стакан как новые snapshots.
-- **Подтверждено тестом:** state с `is_ready=True` и заведомо старым `ts_exchange=1` был возвращён как нормальный WS book.
-- **Что исправить:**
-  1. Хранить локальный timestamp последнего успешно применённого snapshot/delta.
-  2. Ввести configurable stale threshold по бирже/режиму.
-  3. При stale не записывать старые levels: вернуть unavailable, выполнить контролируемый REST fallback либо записать gap/source status.
-  4. Проверять freshness по каждому symbol, не по последнему сообщению общей connection.
-  5. После reconnect сбрасывать `is_ready` до нового snapshot.
-  6. Добавить тесты stale state, reconnect без snapshot и замолчавшего отдельного symbol.
+- **Реализовано (2026-06):**
+  - `LiveOrderbookState.updated_at_ms` + `invalidate()`; freshness helper `is_book_fresh()`;
+  - `get_perp_book` / spot WS quotes: не отдавать данные старше `ACTIVITY_WS_BOOK_STALE_THRESHOLD_S` (default **3 s**);
+  - reconnect Bybit/OKX/MEXC → `invalidate_books` / `invalidate_spot_quotes` до нового snapshot;
+  - gap `ws_stale` **не** добавляли (skip tick через пустой book достаточно);
+  - тесты: `tests/activity_layer/test_orderbook_freshness.py`.
 - **Критерий готовности:** старый state не создаёт snapshot с текущим `ts`; после нового snapshot запись восстанавливается.
 
 ---

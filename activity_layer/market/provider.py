@@ -9,7 +9,8 @@ from activity_layer.config import ActivitySettings
 from activity_layer.db import ActivityDatabase
 from activity_layer.models import OrderbookSnapshotRawRow
 from activity_layer.orderbook_features import build_orderbook_features, compute_basis, mid_from_best
-from exchanges.common.orderbook_state import OrderbookState
+from app.utils import now_ms
+from exchanges.common.orderbook_state import OrderbookState, is_book_fresh
 
 from .rest_provider import RestProvider
 from .ws_pool import SUPPORTED_WS_EXCHANGES, WsBookTarget, WsPool
@@ -64,6 +65,9 @@ class MarketDataLayer:
             state = self.ws_pool.get_book(exchange, perp_symbol)
             if state is None or not state.is_ready:
                 return [], []
+            max_age_ms = int(self.settings.ws_book_stale_threshold_s * 1000)
+            if not is_book_fresh(state, max_age_ms=max_age_ms, now_ms=now_ms()):
+                return [], []
             return state.levels()
         return await self.rest.fetch_perp_book(exchange, perp_symbol)
 
@@ -88,8 +92,18 @@ class MarketDataLayer:
         )
         read_transport: TransportKind = "rest" if transport == "ws_warmup" else transport
         if read_transport == "ws" and exchange in ("mexc", "okx"):
-            bid, ask = self.ws_pool.get_spot_quote(exchange, spot_symbol)
-            spot_mid = mid_from_best(bid, ask)
+            max_age_ms = int(self.settings.ws_book_stale_threshold_s * 1000)
+            current_ms = now_ms()
+            if self.ws_pool.is_spot_quote_fresh(
+                exchange,
+                spot_symbol,
+                now_ms=current_ms,
+                max_age_ms=max_age_ms,
+            ):
+                bid, ask = self.ws_pool.get_spot_quote(exchange, spot_symbol)
+                spot_mid = mid_from_best(bid, ask)
+            else:
+                spot_mid = None
             if spot_mid is None:
                 spot_mid = await self.rest.fetch_spot_mid(exchange, spot_symbol)
         else:

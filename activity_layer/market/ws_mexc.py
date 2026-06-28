@@ -119,6 +119,7 @@ async def run_futures_loop(pool: WsPool, shard_pool: MexcShardPool, shard_id: in
             await asyncio.sleep(0.5)
             continue
         controlled_reconnect = False
+        pool.invalidate_books("mexc", set(symbols))
         try:
             async with MexcFuturesWsConnection(
                 pool.settings.mexc_futures_ws_url,
@@ -167,6 +168,7 @@ async def run_spot_loop(pool: WsPool, shard_pool: MexcShardPool, shard_id: int) 
             await asyncio.sleep(0.5)
             continue
         controlled_reconnect = False
+        pool.invalidate_spot_quotes("mexc", set(symbols))
         try:
             async with MexcSpotWsConnection(
                 pool.settings.mexc_spot_ws_url,
@@ -236,7 +238,7 @@ def process_spot_message(pool: WsPool, raw_message: bytes | str) -> None:
     symbol, bid, ask = parsed
     if bid is None and ask is None:
         return
-    pool._spot_quotes[("mexc", symbol)] = (bid, ask)
+    pool.set_spot_quote("mexc", symbol, bid, ask, updated_at_ms=now_ms())
 
 
 def process_futures_message(pool: WsPool, raw_message: str) -> None:

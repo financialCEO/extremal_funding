@@ -4,6 +4,7 @@ from typing import Any
 
 from exchanges.common.orderbook_state import LiveOrderbookState
 from exchanges.common.parsing import parse_float, parse_int
+from app.utils import now_ms
 
 
 def futures_depth_subscribe(symbol: str) -> dict[str, Any]:
@@ -50,6 +51,8 @@ def apply_mexc_futures_depth_message(state: LiveOrderbookState, message: dict[st
     state.asks = _mexc_futures_levels(data.get("asks", []))
     state.ts_exchange = parse_int(data.get("cts")) or parse_int(message.get("ts")) or state.ts_exchange
     state.is_ready = bool(state.bids or state.asks)
+    if state.is_ready:
+        state.mark_updated(now_ms())
     return state.is_ready
 
 
