@@ -61,6 +61,8 @@ class ActivitySettings:
 
     announcement_poll_interval_s: float = _float_env("ACTIVITY_ANNOUNCEMENT_POLL_INTERVAL_S", 3600.0)
     instrument_refresh_interval_s: float = _float_env("ACTIVITY_INSTRUMENT_REFRESH_INTERVAL_S", 300.0)
+    announcement_max_age_days: float = _float_env("ACTIVITY_ANNOUNCEMENT_MAX_AGE_DAYS", 3.0)
+    listing_max_past_days: float = _float_env("ACTIVITY_LISTING_MAX_PAST_DAYS", 3.0)
 
     flush_every_sec: float = _float_env("ACTIVITY_FLUSH_EVERY_SEC", 5.0)
     flush_max_rows: int = _int_env("ACTIVITY_FLUSH_MAX_ROWS", 1000)

@@ -351,6 +351,24 @@
 
 ---
 
+### AL-020 — Фильтр свежести анонсов и отложенный старт листинга
+
+- **Статус:** `done`
+- **Приоритет:** `P1`
+- **Контекст:** `activity_layer/activity_filter.py`, `main.py::_process_activity()`, OKX help parser, `db.get_active_watchlist()`.
+- **Проблема:** первый poll забирал исторический backlog (Bybit до мая, OKX — все help-статьи с `published_at=now()`), шёл spam в Telegram; будущие листинги сразу попадали в запись.
+- **Реализовано (2026-06):**
+  - `ACTIVITY_ANNOUNCEMENT_MAX_AGE_DAYS` (default 3) — skip ingest + Telegram для старых `published_at`;
+  - `ACTIVITY_LISTING_MAX_PAST_DAYS` (default 3) — skip listing с прошедшим `start_time`;
+  - skip без `published_at` и `start_time` (`missing_event_time`);
+  - OKX: убран 404 URL `/help/category/listings`, 404 → warning без traceback; `published_at` из HTML рядом со ссылкой, не `now_ms()`;
+  - будущий listing: symbol в БД, watchlist/recording только когда `start_time <= now` (+ retry в instrument refresh);
+  - Telegram `unclassified_activity`, `missing_end_time`, `symbol_not_detected` **не отключались**;
+  - тесты: `test_activity_filter.py`, обновлён `test_okx_announcements.py`.
+- **Критерий готовности:** повторный cold start не тащит майские Bybit/OKX backlog; future listing ждёт `start_time`; live Telegram-поведение сохранено для принятых событий.
+
+---
+
 ## Шаблон для новых записей
 
 ```markdown

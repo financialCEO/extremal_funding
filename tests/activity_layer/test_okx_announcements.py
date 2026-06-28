@@ -13,9 +13,11 @@ from activity_layer.exchange_announcements.okx_announcements import (
 
 LOCALE_HTML = """
 <html><body>
+  <time datetime="2026-06-28">Jun 28</time>
   <a href="/en-eu/help/okx-will-launch-gram-usd-and-gram-eur-for-spot-trading">
     OKX will launch GRAM-USD and GRAM-EUR for spot trading
   </a>
+  <span>2026-06-27</span>
   <a href="/en-eu/help/okx-to-list-virtuals-protocol-virtual-for-spot-trading">
     OKX to list Virtuals Protocol (VIRTUAL) for spot trading
   </a>
@@ -71,6 +73,8 @@ class OkxParseHelpHtmlTests(unittest.TestCase):
         self.assertIn("/en-eu/help/", items[0].url)
         self.assertEqual(items[0].exchange, "okx")
         self.assertEqual(items[0].dedup_key, items[0].url)
+        self.assertIsNotNone(items[0].published_at_ms)
+        self.assertIsNotNone(items[1].published_at_ms)
 
     def test_parses_legacy_help_links(self) -> None:
         items = _parse_help_html(LEGACY_HTML, "source")

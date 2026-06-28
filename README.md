@@ -817,6 +817,8 @@ ACTIVITY_LAYER_DB=data/activity_layer.db
 ACTIVITY_ENABLED_EXCHANGES=bybit,okx,mexc
 ACTIVITY_HTTP_TIMEOUT_S=30
 ACTIVITY_ANNOUNCEMENT_POLL_INTERVAL_S=3600
+ACTIVITY_ANNOUNCEMENT_MAX_AGE_DAYS=3
+ACTIVITY_LISTING_MAX_PAST_DAYS=3
 ACTIVITY_INSTRUMENT_REFRESH_INTERVAL_S=300
 ACTIVITY_DAEMON_LOOP_INTERVAL_S=5
 ACTIVITY_RECORDING_MODE_SYNC_INTERVAL_S=10
@@ -912,6 +914,8 @@ WS для биржи release'ится (не держим мёртвые подп
 **WS transport sync (AL-016).** `_sync_ws_transport()` с per-watchlist lock: при переходе в fast mode (`listing_launch`, `funding_window`, `ws_warmup`) — `ensure_ws` один раз; при возврате в `normal` — `release_ws` один раз. Переход `ws_warmup ↔ funding_window` не дёргает connect/disconnect.
 
 **Freshness (AL-014).** WS orderbook и spot quotes старше `ACTIVITY_WS_BOOK_STALE_THRESHOLD_S` (default 3 s) не используются — tick пропускается или fallback на REST (spot). Парсеры в `exchanges/*/orderbook.py` игнорируют delta/snapshot с `ts < state.ts_exchange` (out-of-order после reconnect).
+
+**Freshness (AL-020).** На ingest пропускаются анонсы старше `ACTIVITY_ANNOUNCEMENT_MAX_AGE_DAYS` и листинги с прошедшим `start_time` (старше `ACTIVITY_LISTING_MAX_PAST_DAYS`). Будущий листинг сохраняется в БД, но watchlist/recording стартует не раньше `start_time`. `unclassified` / `missing_end_time` / `symbol_not_detected` в Telegram для **принятых** событий не отключены.
 
 ### Источники activity
 

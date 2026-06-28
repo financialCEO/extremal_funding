@@ -7,9 +7,9 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from activity_layer.activity_filter import parse_iso_date_to_ms
 from activity_layer.config import ActivitySettings
 from activity_layer.models import RawActivity
-from app.utils import now_ms
 
 
 logger = logging.getLogger(__name__)
@@ -19,8 +19,10 @@ OKX_HELP_PAGES = (
     f"{OKX_BASE_URL}/help/section/announcements-latest-announcements",
     f"{OKX_BASE_URL}/help/section/announcements-new-listings",
     f"{OKX_BASE_URL}/help/category/announcements",
-    f"{OKX_BASE_URL}/help/category/listings",
 )
+
+_DATE_PATTERN = re.compile(r'datetime="(?P<iso>\d{4}-\d{2}-\d{2}[^"]*)"', re.IGNORECASE)
+_ISO_IN_TEXT = re.compile(r"(?P<iso>\d{4}-\d{2}-\d{2})")
 
 _MIN_HTML_LEN_FOR_PARSE_WARNING = 500
 _MAX_ARTICLES_PER_PAGE = 30
@@ -56,6 +58,12 @@ class OkxAnnouncementClient:
                 try:
                     response = await client.get(page_url)
                     response.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code == 404:
+                        logger.warning("OKX help page not found (404): %s", page_url)
+                        continue
+                    logger.exception("OKX help page fetch failed: %s", page_url)
+                    continue
                 except Exception:
                     logger.exception("OKX help page fetch failed: %s", page_url)
                     continue
@@ -89,12 +97,13 @@ def _parse_help_html(html: str, source_page: str) -> list[RawActivity]:
         if url is None or url in seen_urls:
             continue
         seen_urls.add(url)
+        published_at_ms = _published_at_from_context(html, match.start())
         activities.append(
             RawActivity(
                 exchange="okx",
                 title=title,
                 url=url,
-                published_at_ms=now_ms(),
+                published_at_ms=published_at_ms,
                 start_time_ms=None,
                 end_time_ms=None,
                 description=f"source_page={source_page}",
@@ -104,6 +113,18 @@ def _parse_help_html(html: str, source_page: str) -> list[RawActivity]:
         if len(activities) >= _MAX_ARTICLES_PER_PAGE:
             break
     return activities
+
+
+def _published_at_from_context(html: str, anchor_start: int) -> int | None:
+    window = html[max(0, anchor_start - 500):anchor_start]
+    for pattern in (_DATE_PATTERN, _ISO_IN_TEXT):
+        matches = list(pattern.finditer(window))
+        if not matches:
+            continue
+        published_at_ms = parse_iso_date_to_ms(matches[-1].group("iso"))
+        if published_at_ms is not None:
+            return published_at_ms
+    return None
 
 
 def normalize_okx_help_url(href: str) -> str | None:

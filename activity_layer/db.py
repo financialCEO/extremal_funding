@@ -304,7 +304,8 @@ class ActivityDatabase:
                         s.base_symbol,
                         e.activity_type,
                         e.needs_review,
-                        e.end_time
+                        e.end_time,
+                        e.start_time
                     FROM activity_symbols s
                     INNER JOIN activity_events e ON e.id = s.activity_id
                     LEFT JOIN activity_watchlist w ON w.activity_symbol_id = s.id
@@ -312,6 +313,34 @@ class ActivityDatabase:
                       AND e.activity_type = 'listing'
                       AND w.id IS NULL
                       AND (e.end_time IS NULL OR e.end_time > ?)
+                    ORDER BY s.id
+                    """,
+                    (current_ms,),
+                ).fetchall()
+            )
+
+    def get_symbols_waiting_for_listing_start(self) -> list[sqlite3.Row]:
+        current_ms = now_ms()
+        with self.connect() as conn:
+            return list(
+                conn.execute(
+                    """
+                    SELECT
+                        s.id AS activity_symbol_id,
+                        s.activity_id,
+                        s.exchange,
+                        s.base_symbol,
+                        e.activity_type,
+                        e.needs_review,
+                        e.start_time
+                    FROM activity_symbols s
+                    INNER JOIN activity_events e ON e.id = s.activity_id
+                    LEFT JOIN activity_watchlist w ON w.activity_symbol_id = s.id
+                    WHERE w.id IS NULL
+                      AND e.activity_type = 'listing'
+                      AND s.recording_enabled = 1
+                      AND e.start_time IS NOT NULL
+                      AND e.start_time <= ?
                     ORDER BY s.id
                     """,
                     (current_ms,),
@@ -357,6 +386,7 @@ class ActivityDatabase:
             )
 
     def get_active_watchlist(self) -> list[sqlite3.Row]:
+        current_ms = now_ms()
         with self.connect() as conn:
             return list(
                 conn.execute(
@@ -364,9 +394,16 @@ class ActivityDatabase:
                     SELECT w.*, s.activity_id
                     FROM activity_watchlist w
                     JOIN activity_symbols s ON s.id = w.activity_symbol_id
+                    JOIN activity_events e ON e.id = s.activity_id
                     WHERE w.recording_status IN ('waiting_for_listing', 'active')
+                      AND (
+                        e.activity_type != 'listing'
+                        OR e.start_time IS NULL
+                        OR e.start_time <= ?
+                      )
                     ORDER BY w.id
-                    """
+                    """,
+                    (current_ms,),
                 ).fetchall()
             )
 

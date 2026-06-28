@@ -8,6 +8,7 @@ import sys
 import httpx
 from loguru import logger
 
+from activity_layer.activity_filter import is_listing_recording_ready, should_reject_activity
 from activity_layer.batch_writer import ActivityBatchWriter, BatchWriterFatalError
 from activity_layer.classifier import classify_activity
 from activity_layer.config import settings
@@ -279,6 +280,16 @@ class ActivityDaemon:
         if self.db.activity_exists(raw.exchange, raw.dedup_key):
             return
         classified = classify_activity(raw)
+        reject = should_reject_activity(raw, classified, settings=settings)
+        if reject is not None:
+            logger.info(
+                "Skipping stale activity exchange=%s reason=%s dedup_key=%s title=%s",
+                raw.exchange,
+                reject.code,
+                raw.dedup_key,
+                raw.title,
+            )
+            return
         activity_id = self.db.insert_activity_event(
             exchange=raw.exchange,
             activity_type=classified.activity_type,
@@ -335,22 +346,27 @@ class ActivityDaemon:
                 activity_type=classified.activity_type,
                 needs_review=classified.needs_review,
                 resolved=resolved,
+                start_time_ms=raw.start_time_ms,
             )
 
     async def _retry_pending_instruments(self) -> None:
-        rows = self.db.get_symbols_waiting_for_instrument()
+        instrument_rows = self.db.get_symbols_waiting_for_instrument()
+        listing_rows = self.db.get_symbols_waiting_for_listing_start()
+        rows = list(instrument_rows) + list(listing_rows)
         if not rows:
             return
-        logger.info("Retrying {} listing symbol(s) waiting for instrument", len(rows))
+        logger.info("Retrying {} pending listing symbol(s)", len(rows))
         for row in rows:
             exchange = str(row["exchange"])
             base_symbol = str(row["base_symbol"])
             resolved = await self.resolver.resolve(exchange, base_symbol)
+            start_time = row["start_time"] if "start_time" in row.keys() else None
             await self._register_symbol(
                 activity_id=int(row["activity_id"]),
                 activity_type=str(row["activity_type"]),
                 needs_review=bool(row["needs_review"]),
                 resolved=resolved,
+                start_time_ms=int(start_time) if start_time is not None else None,
             )
 
     async def _register_symbol(
@@ -360,6 +376,7 @@ class ActivityDaemon:
         activity_type: str,
         needs_review: bool,
         resolved: ResolvedInstrument,
+        start_time_ms: int | None = None,
     ) -> None:
         resolved = _resolved_for_listing_activity(resolved, activity_type)
         symbol_id = self.db.upsert_activity_symbol(activity_id=activity_id, resolved=resolved)
@@ -371,6 +388,14 @@ class ActivityDaemon:
             )
             return
         if not resolved.recording_enabled or not resolved.spot_symbol or not resolved.perp_symbol:
+            return
+        if not is_listing_recording_ready(activity_type=activity_type, start_time_ms=start_time_ms):
+            logger.info(
+                "Listing {} {} waiting for start_time={}",
+                resolved.exchange,
+                resolved.base_symbol,
+                start_time_ms,
+            )
             return
         recording_mode = "listing_launch" if activity_type == "listing" else "normal"
         if needs_review:
