@@ -284,15 +284,16 @@
 
 ### AL-016 — WS остаётся активным после выхода из fast mode
 
-- **Статус:** `open`
+- **Статус:** `done`
 - **Приоритет:** `P2`
 - **Контекст:** `activity_layer/recorder.py`, `_resolve_transport()`, market loops и `release_ws()`.
-- **Проблема:** после `ws_warmup`/`funding_window` подписка не освобождается при возврате в `normal`; `release_ws()` вызывается только при полном завершении recorder.
-- **Что исправить:**
-  1. Централизованно отслеживать transport каждого watchlist и переходы `REST -> warmup/WS -> REST`.
-  2. На переходе в REST вызывать `release_ws()` один раз, без гонки между orderbook и basis loops.
-  3. Сохранить новый warmup перед следующим funding window.
-  4. Добавить тест последовательности modes и числа subscriptions до/во время/после окна.
+- **Проблема:** после `ws_warmup`/`funding_window` подписка не освобождалась при возврате в `normal`; `release_ws()` вызывался только при полном завершении recorder.
+- **Реализовано (2026-06):**
+  - `_sync_ws_transport()` с per-watchlist lock и `_active_transport`;
+  - orderbook/basis loops вызывают sync вместо прямого `ensure_ws`;
+  - переход `ws`/`ws_warmup` → `rest` → `release_ws` один раз; `rest` → `ws`/`ws_warmup` → `ensure_ws`;
+  - `ws` ↔ `ws_warmup` без лишних ensure/release;
+  - тесты: `tests/activity_layer/test_ws_transport_sync.py`.
 - **Критерий готовности:** после funding window subscriptions очищены; перед следующим окном WS снова прогревается и получает snapshot.
 
 ---

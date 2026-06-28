@@ -52,6 +52,8 @@ class ActivityRecorder:
         self._finalize_locks: dict[int, asyncio.Lock] = {}
         self._targets: dict[int, WatchlistTarget] = {}
         self._synced_mode: dict[int, str] = {}
+        self._active_transport: dict[int, Literal["rest", "ws", "ws_warmup"]] = {}
+        self._transport_locks: dict[int, asyncio.Lock] = {}
 
     async def sync_watchlist(self, rows: list[WatchlistTarget]) -> None:
         active_ids = {row.watchlist_id for row in rows}
@@ -62,6 +64,8 @@ class ActivityRecorder:
                 self._tasks.pop(watchlist_id, None)
                 self._targets.pop(watchlist_id, None)
                 self._synced_mode.pop(watchlist_id, None)
+                self._active_transport.pop(watchlist_id, None)
+                self._transport_locks.pop(watchlist_id, None)
         for row in rows:
             if row.watchlist_id in self._tasks:
                 continue
@@ -81,6 +85,8 @@ class ActivityRecorder:
         self._stop_events.clear()
         self._targets.clear()
         self._synced_mode.clear()
+        self._active_transport.clear()
+        self._transport_locks.clear()
         logger.info("Activity recorder shutdown complete")
 
     def sync_recording_modes(self) -> None:
@@ -170,6 +176,27 @@ class ActivityRecorder:
             self._next_funding_time.pop(target.watchlist_id, None)
             self._targets.pop(target.watchlist_id, None)
             self._synced_mode.pop(target.watchlist_id, None)
+            self._active_transport.pop(target.watchlist_id, None)
+            self._transport_locks.pop(target.watchlist_id, None)
+
+    async def _sync_ws_transport(
+        self,
+        target: WatchlistTarget,
+        log_id: int,
+    ) -> Literal["rest", "ws", "ws_warmup"]:
+        """Ensure or release WS subscription on transport transitions (thread-safe for parallel loops)."""
+        lock = self._transport_locks.setdefault(target.watchlist_id, asyncio.Lock())
+        async with lock:
+            new_transport = self._resolve_transport(target)
+            old_transport = self._active_transport.get(target.watchlist_id, "rest")
+            needs_ws = new_transport in ("ws", "ws_warmup")
+            had_ws = old_transport in ("ws", "ws_warmup")
+            if needs_ws and not had_ws:
+                await self.market.ensure_ws(target, log_id)
+            elif not needs_ws and had_ws:
+                await self.market.release_ws(target.watchlist_id)
+            self._active_transport[target.watchlist_id] = new_transport
+            return new_transport
 
     async def _orderbook_loop(self, target: WatchlistTarget, log_id: int) -> None:
         while not self._finalized.get(target.watchlist_id):
@@ -177,9 +204,7 @@ class ActivityRecorder:
                 return
             mode = self._resolve_mode(target)
             interval = self._orderbook_interval(mode)
-            transport = self._resolve_transport(target)
-            if transport in ("ws", "ws_warmup"):
-                await self.market.ensure_ws(target, log_id)
+            transport = await self._sync_ws_transport(target, log_id)
             read_transport: Literal["rest", "ws", "ws_warmup"] = (
                 "rest" if transport == "ws_warmup" else transport
             )
@@ -232,9 +257,7 @@ class ActivityRecorder:
                 return
             mode = self._resolve_mode(target)
             interval = self._basis_interval(mode)
-            transport = self._resolve_transport(target)
-            if transport in ("ws", "ws_warmup"):
-                await self.market.ensure_ws(target, log_id)
+            transport = await self._sync_ws_transport(target, log_id)
             read_transport: Literal["rest", "ws", "ws_warmup"] = (
                 "rest" if transport == "ws_warmup" else transport
             )
